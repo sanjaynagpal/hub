@@ -128,12 +128,22 @@ It must complete an initial connection to the upstream's
 `GET /-/hub/events` (gated by `-allow-proxies` on the upstream) within
 `-join-timeout` before it starts serving at all (`main()` `log.Fatal`s
 otherwise) — but a later disconnect degrades to serving possibly-stale
-cached content, not failing requests. Staleness is bounded two ways: the
-event stream invalidates affected cache entries the instant the upstream
-changes (mirroring `regenerateForVersionDir`'s own "walk up" shape as
-deletion instead of regeneration), and a `-sync-interval` poll fallback
-re-validates cached `maven-metadata.xml` files only while that stream is
-down. See the README's "Proxy mode" section for the full flag list.
+cached content, not failing requests. The event stream invalidates affected cache
+entries the instant the upstream changes (mirroring `regenerateForVersionDir`'s
+own "walk up" shape as deletion instead of regeneration), and a
+`-sync-interval` poll fallback re-validates cached `maven-metadata.xml` files
+while that stream is down. A stream silent for `eventIdleTimeout` (the hub
+pings every `keepAliveInterval`) is dropped and reconnected. See the README's
+"Proxy mode" section for the full flag list.
+
+`reconcileWithManifest` is the catch-up for both modes. It compares local files
+with the hub's `GET /-/hub/manifest` (`handleManifest` in main.go, gated by
+`-allow-proxies` like `/-/hub/events`) by size and mtime; fetched files are
+stamped with the upstream mtime from the `X-Hub-Mtime` header so that
+comparison works. It runs only from `runSync`, triggered through
+`requestSync` at startup and on every reconnect, and retries on failure.
+**A manifest must be complete or an error** — whatever it omits gets deleted.
+The hub aborts the connection on a walk error for that reason.
 
 One Windows-specific wrinkle worth knowing if touching `proxy.go`:
 `invalidate`'s `os.RemoveAll` and the cache-fill `os.Rename` both retry
@@ -145,23 +155,12 @@ source of test flakiness on this repo's native-Windows dev loop, not
 theoretical; don't remove the retry as dead code.
 
 **Mirror mode** (`-mirror`, requires `-upstream`) is a `proxyState` with
-`mirror: true` — it reuses `newProxyHandler`/`serveOrFetch`/
-`fetchAndCache`/`invalidate`/the event loop completely unchanged (a
-mirror's cache-miss and event-invalidation behavior is identical to a
-plain proxy's). What it adds: `startBackgroundSync` additionally launches
-`runFullSync` (one eager `reconcileWithManifest` pass right after join) and
-`runMirrorPollFallback` (the same ticker/`connected`-gated shape as
-`runPollFallback`, but calling `reconcileWithManifest` instead of
-`pollOnce`). `reconcileWithManifest` fetches the hub-side
-`GET /-/hub/manifest` endpoint (`handleManifest` in main.go, gated by
-`-allow-proxies` exactly like `/-/hub/events` — an NDJSON listing of every
-regular file under `repoRoot`, metadata/checksums included) and reconciles:
-fetches anything missing locally (bounded by `-mirror-concurrency`), and
-`removeRetry`s anything local no longer in the manifest (catches an
-upstream deletion that happened during a disconnect). This is the only
-mechanism by which a mirror discovers brand-new upstream artifacts it was
-never asked for — a plain proxy's `pollOnce` can't, since it only
-re-validates paths already cached.
+`mirror: true`. Misses are served the same way as a proxy's. On a "changed"
+event it does **not** invalidate (that left the mirror with holes); it calls
+`requestSync`, and `reconcileWithManifest` fetches missing or changed files
+(bounded by `-mirror-concurrency`) and removes deleted ones. The old copy stays
+until the new one is renamed into place. This is the only mechanism by which a
+mirror discovers upstream artifacts it was never asked for.
 
 ### Metadata regeneration (the core logic)
 

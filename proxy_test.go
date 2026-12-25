@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -333,5 +334,133 @@ func TestProxyDirectoryRequestNotCached(t *testing.T) {
 	}
 	if info, err := os.Stat(full); err == nil && !info.IsDir() {
 		t.Fatalf("a directory-shaped request was cached as a file at %s", full)
+	}
+}
+
+// ---- resync after notices, reconnects and failures --------------------------
+
+// waitForContent polls until root/rel holds want, or is gone when want is "".
+func waitForContent(t *testing.T, root, rel, want string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	var got []byte
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		got, err = os.ReadFile(full)
+		if want == "" && os.IsNotExist(err) || want != "" && err == nil && string(got) == want {
+			return
+		}
+	}
+	t.Fatalf("%s: got %q (err %v), want %q", rel, got, err, want)
+}
+
+// A mirror that stays connected must pick up new and changed files, and must
+// keep the rest when an artifact-level notice arrives.
+func TestMirrorFollowsUpstreamWhileConnected(t *testing.T) {
+	upstream, _ := newUpstreamServer(t, "deployer", "s3cret")
+	t.Cleanup(upstream.Close)
+	mustPut(t, upstream.URL, "g/a/1.0/a-1.0.jar", "one")
+	_, px := newTestMirror(t, upstream, "deployer", "s3cret")
+	waitForContent(t, px.root, "g/a/1.0/a-1.0.jar", "one")
+
+	mustPut(t, upstream.URL, "g/a/2.0/a-2.0.jar", "two")
+	waitForContent(t, px.root, "g/a/2.0/a-2.0.jar", "two")
+
+	mustPut(t, upstream.URL, "g/a/maven-metadata.xml", "ignored") // mvn deploy does this
+	mustPut(t, upstream.URL, "g/a/1.0/a-1.0.jar", "uno")          // same size, new content
+	waitForContent(t, px.root, "g/a/1.0/a-1.0.jar", "uno")
+	waitForContent(t, px.root, "g/a/2.0/a-2.0.jar", "two")
+}
+
+// A change whose notice never arrived is caught when the stream reconnects.
+func TestReconnectCatchesMissedChanges(t *testing.T) {
+	for name, mirror := range map[string]bool{"proxy": false, "mirror": true} {
+		t.Run(name, func(t *testing.T) {
+			upstream, _ := newUpstreamServer(t, "", "")
+			t.Cleanup(upstream.Close)
+			mustPut(t, upstream.URL, "g/a/1.0/a-1.0.jar", "old")
+			mustPut(t, upstream.URL, "g/b/1.0/b-1.0.jar", "doomed")
+			srv, px := newTestProxyState(t, upstream, "", "", mirror)
+			if !mirror {
+				px.startBackgroundSync(t.Context())
+				for _, p := range []string{"/g/a/1.0/a-1.0.jar", "/g/b/1.0/b-1.0.jar"} {
+					resp, err := http.Get(srv.URL + p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body.Close()
+				}
+			}
+			waitForContent(t, px.root, "g/a/1.0/a-1.0.jar", "old")
+			waitForContent(t, px.root, "g/b/1.0/b-1.0.jar", "doomed")
+
+			// Change the upstream's disk directly, so no notice is sent.
+			if err := os.WriteFile(filepath.Join(repoRoot, "g", "a", "1.0", "a-1.0.jar"), []byte("newer"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(filepath.Join(repoRoot, "g", "b")); err != nil {
+				t.Fatal(err)
+			}
+			upstream.CloseClientConnections()
+
+			want := "" // a proxy drops the stale copy
+			if mirror {
+				want = "newer"
+			}
+			waitForContent(t, px.root, "g/a/1.0/a-1.0.jar", want)
+			waitForContent(t, px.root, "g/b/1.0/b-1.0.jar", "")
+		})
+	}
+}
+
+// A cut-off listing must not be mistaken for a shorter repository.
+func TestTruncatedManifestDeletesNothing(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"path":"other.jar","size":1,"mtime":1}`+"\n")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	defer upstream.Close()
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := newProxyState(t.TempDir(), u, "", "", time.Minute, true, 1)
+	keep := filepath.Join(px.root, "keep.jar")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := px.reconcileWithManifest(t.Context()); err == nil {
+		t.Fatal("expected an error for a truncated manifest")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("file was removed: %v", err)
+	}
+}
+
+// A connection that stays open but says nothing is dropped and redialed.
+func TestSilentEventStreamReconnects(t *testing.T) {
+	var connects atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connects.Add(1)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(upstream.Close)
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := newProxyState(t.TempDir(), u, "", "", time.Minute, false, 1)
+	px.eventIdleTimeout = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel) // runs before upstream.Close
+	if err := px.join(ctx, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); connects.Load() < 3; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("connected %d times, want at least 3", connects.Load())
+		}
 	}
 }
