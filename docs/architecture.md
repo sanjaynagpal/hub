@@ -93,7 +93,7 @@ used on this host; see the non-goals note in §2. In standalone mode, one
 | Method | Handling |
 |---|---|
 | `GET`/`HEAD` | `http.FileServer(http.Dir(repoRoot))` — directory listing and file serving come from the stdlib for free |
-| `PUT` | `handlePut` — writes the uploaded file, then triggers metadata regeneration (disabled entirely under `-read-only`, see §4.3) |
+| `PUT` | `handlePut` — writes the uploaded file, then triggers metadata regeneration (disabled entirely under `-read-only`, see §6) |
 | `DELETE` | `handleDelete` — removes a file (also disabled under `-read-only`) |
 
 Every filesystem-touching request path is resolved through `safePath`
@@ -125,6 +125,8 @@ The server terminates TLS itself (`tls.go`); there is no reverse proxy.
 - TLS 1.2 minimum with Go's default cipher suites, HTTP/2, HSTS.
 - The certificate is re-read when its files change, so renewal needs no
   restart or reload. A failed reload keeps the previous certificate.
+- A `PUT` body that stalls for 60 seconds is aborted (not reachable on this
+  host, which rejects writes). There is no timeout for stalled downloads.
 - The port 80 listener only redirects and serves ACME challenges; it never
   touches the repository.
 - The service runs as non-root with `CAP_NET_BIND_SERVICE` for ports 80/443.
@@ -173,7 +175,7 @@ host would need to think about more carefully.
 
 | File | Role |
 |---|---|
-| `playbook.yml` | Cross-compiles `linux/amd64` locally, installs the binary + systemd unit under a dedicated non-root `mavenrepo` system user, provisions TLS (`self_signed` or `acme`, see §4.5/§7) |
+| `playbook.yml` | Cross-compiles `linux/amd64` locally, installs the binary + systemd unit under a dedicated non-root `mavenrepo` system user, provisions TLS (`self_signed`, `acme` or `external`, see §4.5/§7) |
 | `publish-artifact.yml` | The operator's actual artifact-publishing workflow (§5) |
 | `templates/*.j2` | systemd units (`mavenrepo`, `cert-renew`) + LB config, parameterized per-host |
 | `group_vars/mavenrepo_servers/vars.yml` | Non-secret host config, including `mavenrepo_read_only: true` and the `acme_*` renewal/notification settings |
@@ -182,8 +184,10 @@ host would need to think about more carefully.
 ### 4.5 `cmd/acmeclient` (TLS provisioning)
 
 Independent single-file Go binary (`cmd/acmeclient/main.go`), same
-stdlib-only discipline as `mavenrepo` itself, but a separate build/binary —
-Run daily via `cert-renew.timer` (systemd) as the `mavenrepo` user, it owns the
+stdlib-only discipline as `mavenrepo` itself, but a separate build/binary.
+Only used when `mavenrepo_tls_mode: acme`; in `external` mode another process
+issues, monitors and renews the certificate, and the playbook only checks that
+the server can read it. Run daily via `cert-renew.timer` (systemd) as the `mavenrepo` user, it owns the
 certificate files the server reads (§4.2).
 
 | Behavior | Detail |
@@ -257,7 +261,7 @@ unit file, writes would be open, since no write credentials are provisioned.
 - **Security hardening**: HTTP server timeouts, an app-layer upload size cap,
   sanitized error responses (no server-side path leakage), built-in
   request/access logging (`-access-log`, on by default), and
-  `server_tokens off;` were reviewed and closed — see the README's "Security
+  not advertising the server software were reviewed and closed — see the README's "Security
   hardening" section for the full list of what's implemented vs. still
   open (no auth rate limiting, no `nosniff` header). Path traversal was
   reviewed and confirmed guarded at both the read (`http.Dir`) and write
@@ -273,7 +277,13 @@ unit file, writes would be open, since no write credentials are provisioned.
   unlike the original design's bespoke REST API assumption — ACME is a fixed
   protocol, so this works against any conformant CA (step-ca, Vault PKI's
   ACME support, etc.) unmodified. Still open: confirming the internal CA
-  actually speaks ACME and has an EAB requirement, if any.
+  actually speaks ACME and has an EAB requirement, if any. If the CA's
+  certificates arrive through another process instead, use
+  `mavenrepo_tls_mode: external`.
+- **Writes on a writeable host**: the server holds its write lock while a `PUT`
+  body streams in, and writes straight to the final path, so a slow upload
+  delays other writes and readers can see a partial file. Not reachable here
+  under `-read-only`.
 - **Snapshot support is present but unused here**: the metadata regeneration
   logic handles `-SNAPSHOT` versions (timestamped and literal), but this
   deployment's use case (vetted, versioned third-party releases) doesn't

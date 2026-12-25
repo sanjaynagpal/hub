@@ -14,9 +14,11 @@
 #   NOTIFY_EXPIRES_AT      RFC3339 expiry timestamp (unset for renewal_failed)
 set -euo pipefail
 
-# Prefer reading the webhook URL from a root-owned, mode-0600 file over
-# hardcoding it here -- this script itself may end up world-readable.
-WEBHOOK_URL="$(cat /etc/nginx/certs/slack-webhook-url)"
+# Prefer reading the webhook URL from a mode-0600 file over hardcoding it here
+# -- this script itself may end up world-readable. The file must be readable by
+# whoever runs acmeclient: root behind nginx, but the mavenrepo user under
+# deploy/ansible, where you should move it (e.g. /etc/mavenrepo/).
+WEBHOOK_URL="$(cat "${WEBHOOK_URL_FILE:-/etc/nginx/certs/slack-webhook-url}")"
 
 case "$NOTIFY_EVENT" in
   renewal_upcoming)  emoji=":hourglass_flowing_sand:" ;;

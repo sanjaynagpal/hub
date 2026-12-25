@@ -56,6 +56,11 @@
         daemon_reload: true
 
   tasks:
+    - name: Check mavenrepo_tls_mode
+      ansible.builtin.assert:
+        that: mavenrepo_tls_mode in ['self_signed', 'acme', 'external']
+        fail_msg: "mavenrepo_tls_mode must be self_signed, acme or external"
+
     - name: Create mavenrepo system group
       ansible.builtin.group:
         name: "{{ mavenrepo_system_group }}"
@@ -120,6 +125,9 @@
       loop:
         - "{{ mavenrepo_tls_dir }}"
         - "{{ mavenrepo_cert_dir }}"
+      # In external mode the certificate files and their directory belong to
+      # another process, so nothing here creates, copies or chmods them.
+      when: mavenrepo_tls_mode != 'external'
 
     # Hosts deployed when nginx terminated TLS keep their certificate and ACME
     # account, so clients that trusted the old certificate still do.
@@ -146,7 +154,7 @@
         remote_src: true
         force: false
       loop: "{{ legacy_tls.results }}"
-      when: not tls_migrated.stat.exists and item.stat.exists
+      when: mavenrepo_tls_mode != 'external' and not tls_migrated.stat.exists and item.stat.exists
 
     - name: Generate a self-signed cert
       ansible.builtin.script:
@@ -168,6 +176,7 @@
       # In acme mode on a new host, neither file exists until the seed below.
       register: cert_perms
       failed_when: cert_perms is failed and mavenrepo_tls_mode == 'self_signed'
+      when: mavenrepo_tls_mode != 'external'
 
     - name: Fix ownership of a carried-over ACME account key
       ansible.builtin.file:
@@ -175,7 +184,7 @@
         owner: "{{ mavenrepo_system_user }}"
         group: "{{ mavenrepo_system_group }}"
         mode: "0600"
-      when: not tls_migrated.stat.exists and legacy_tls.results[2].stat.exists
+      when: mavenrepo_tls_mode != 'external' and not tls_migrated.stat.exists and legacy_tls.results[2].stat.exists
 
     - name: Record that the migration ran
       ansible.builtin.copy:
@@ -183,6 +192,42 @@
         dest: "{{ mavenrepo_tls_dir }}/.migrated"
         force: false
         mode: "0644"
+      when: mavenrepo_tls_mode != 'external'
+
+    # A timer left from acme mode would overwrite the certificate.
+    - name: Look for a cert-renew timer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/cert-renew.timer
+      register: renew_timer
+
+    - name: Disable the ACME renewal timer outside acme mode
+      ansible.builtin.systemd:
+        name: cert-renew.timer
+        state: stopped
+        enabled: false
+      when: mavenrepo_tls_mode != 'acme' and renew_timer.stat.exists
+
+    # Runs before nginx is stopped, so a bad or unreadable certificate fails
+    # the play while the host is still serving.
+    - name: Check that mavenrepo can read the external certificate and key, and that they match
+      ansible.builtin.shell: |
+        runuser -u {{ mavenrepo_system_user }} -- sh -c '
+          cert=$(openssl x509 -in "$1" -noout -pubkey) &&
+          key=$(openssl pkey -in "$2" -pubout -passin pass:) &&
+          [ "$cert" = "$key" ]
+        ' check "{{ mavenrepo_external_cert_file }}" "{{ mavenrepo_external_key_file }}"
+      changed_when: false
+      when: mavenrepo_tls_mode == 'external'
+
+    # The unit sets ProtectHome=true, which hides these from the service even
+    # when the file permissions would allow reading them.
+    - name: Reject certificate paths the service can't see
+      ansible.builtin.assert:
+        that:
+          - mavenrepo_external_cert_file is not match('/(home|root|run/user)/')
+          - mavenrepo_external_key_file is not match('/(home|root|run/user)/')
+        fail_msg: "external certificate files can't be under /home, /root or /run/user"
+      when: mavenrepo_tls_mode == 'external'
 
     - name: Create the ACME HTTP-01 webroot
       ansible.builtin.file:

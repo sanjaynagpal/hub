@@ -24,7 +24,7 @@ and 80) to every host in the `mavenrepo_servers` group — currently just
 1. **`-pass-file` flag added to `main.go`.** The server only took the write
    password as a bare `-pass` flag before, which would've sat in plaintext in
    the systemd unit and been visible to any local user via `ps`/`/proc`.
-   `-pass-file` points at a root-owned, mode-0600 file instead; the playbook
+   `-pass-file` points at a mode-0600 file owned by the service user instead; the playbook
    writes the vaulted password there rather than putting it on the command
    line. `-pass` still works for quick manual runs.
 2. **`cmd/acmeclient` (a minimal stdlib-only RFC 8555 ACME client) replaced
@@ -64,10 +64,13 @@ and 80) to every host in the `mavenrepo_servers` group — currently just
 Set in `group_vars/mavenrepo_servers/vars.yml` (non-secret, committed):
 
 - `mavenrepo_domain` — `mvn-dev-repo.slab.com`
-- `mavenrepo_tls_mode` — `self_signed` (default, for now) or `acme`. Flip
-  this once `acme_directory_url` points at the real internal CA — no code
-  changes needed, since ACME is a fixed protocol rather than a contract this
-  repo has to guess at.
+- `mavenrepo_tls_mode` — `self_signed` (default, for now), `acme` or
+  `external` (see "Certificates from another process"). Use `acme` once
+  `acme_directory_url` points at the real internal CA — no code changes needed,
+  since ACME is a fixed protocol rather than a contract this repo has to guess
+  at.
+- `mavenrepo_external_cert_file` / `mavenrepo_external_key_file` — `external`
+  mode only.
 - `mavenrepo_https_port`, `mavenrepo_http_port`, `mavenrepo_hsts_max_age`,
   `mavenrepo_tls_dir`, `mavenrepo_cert_dir`, `mavenrepo_acme_webroot`
 - `mavenrepo_disable_nginx` — `true` by default; stops and disables nginx so
@@ -214,6 +217,30 @@ firewall manager, deliberately left out of this playbook).
 - Switching `mavenrepo_tls_mode` from `self_signed` to `acme` later will not by
   itself replace the self-signed cert on disk — delete
   `{{ mavenrepo_cert_dir }}/fullchain.pem` on the host first.
+
+## Certificates from another process
+
+Set `mavenrepo_tls_mode: external` when something else obtains, monitors and
+renews the certificate. Set `mavenrepo_external_cert_file` and
+`mavenrepo_external_key_file` if it writes anywhere other than
+`{{ mavenrepo_cert_dir }}/`.
+
+That process must:
+
+- write a PEM chain (leaf first) and an unencrypted PEM key;
+- keep both readable by the `mavenrepo` user after every renewal (for example
+  owner `root`, group `mavenrepo`, key mode `0640`), along with the directories
+  above them, outside `/home`, `/root` and `/run/user`;
+- replace each file by renaming a new one into place;
+- have both files in place before the playbook runs. On a new host, the first
+  run creates the `mavenrepo` user and then fails at the certificate check;
+  deliver the files and run it again.
+
+`mavenrepo` re-reads changed files without a restart. It doesn't check expiry,
+so monitoring stays with that process. With two backends, deliver to both.
+
+In this mode the playbook never changes the files, and it disables a
+`cert-renew.timer` left from `acme` mode.
 
 ## Moving off nginx
 

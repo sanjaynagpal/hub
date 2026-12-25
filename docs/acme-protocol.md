@@ -4,7 +4,7 @@ _Last updated: 2026-08-17_
 
 This is a protocol-level reference for ACME (Automated Certificate Management
 Environment), the spec `cmd/acmeclient` implements to obtain the mavenrepo
-nginx front's TLS certificate from the internal CA. It documents the
+server's TLS certificate from the internal CA. It documents the
 protocol itself — message format, resources, state machines, the full
 issuance flow, and renewal — independent of this repo's specific client. Where useful,
 sections point at the exact function in [`cmd/acmeclient/main.go`](../cmd/acmeclient/main.go)
@@ -239,10 +239,11 @@ correct key authorization requires possessing the account private key, which
 is what ties "this specific account requested this" to "this specific domain
 responded correctly" — a bare `token` alone wouldn't prove that.
 
-This repo uses **HTTP-01** because nginx already serves plaintext HTTP on
-port 80 (for the redirect-to-HTTPS vhost) and can trivially serve a static
-file alongside it (`location /.well-known/acme-challenge/` in
-`deploy/*/mavenrepo.conf*`) — no DNS API integration or a second TLS
+This repo uses **HTTP-01** because whatever fronts the repository already
+serves plaintext HTTP on port 80 for the redirect to HTTPS, and can serve a
+static file alongside it: Hub itself (`-http-addr` with `-acme-webroot`), or
+nginx (`location /.well-known/acme-challenge/` in
+`deploy/nginx/mavenrepo.conf`) — no DNS API integration or a second TLS
 listener needed. DNS-01 is the only option that works for a domain with no
 public HTTP endpoint at all (e.g. wildcard certs, or fully internal DNS
 namespaces the CA can still resolve); it wasn't needed here.
@@ -257,7 +258,7 @@ authorization until `valid`.
 sequenceDiagram
     participant Client
     participant CA as ACME server (CA)
-    participant Domain as Target domain (nginx)
+    participant Domain as Target domain (Hub or nginx)
 
     Client->>CA: GET directory
     CA-->>Client: endpoint URLs

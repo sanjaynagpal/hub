@@ -60,7 +60,8 @@ Hub can terminate TLS itself, with no reverse proxy:
 ```
 
 - HTTP/2 and TLS 1.2+ are used. The certificate files are re-read when they change, so a renewal needs no restart.
-- `-acme-webroot` also lets Hub start before the certificate exists, so [`cmd/acmeclient`](cmd/acmeclient/) can obtain the first one. Point its `-webroot` at the same directory, its `-cert-dir` at the certificate's directory, and pass `-reload-cmd ""`.
+- `-acme-webroot` also lets Hub start before the certificate exists, so [`cmd/acmeclient`](cmd/acmeclient/) can obtain the first one. Run it as the same user as Hub, with `-webroot` set to the same directory, `-cert-dir` to the certificate's directory, `-account-key` to a path that user can write (the default is under `/etc/nginx/`), and `-reload-cmd ""`.
+- Certificates from any other source work too: write a PEM chain (leaf first) and an unencrypted key, and replace each file by renaming a new one into place. Hub doesn't check expiry, so monitor that separately.
 - The user Hub runs as must be able to read the key. Ports below 1024 need `CAP_NET_BIND_SERVICE` on Linux.
 - These flags work in proxy and mirror mode too. Without `-tls-cert`, Hub serves plain HTTP, for use behind a reverse proxy (see [`deploy/nginx/`](deploy/nginx/)).
 
@@ -123,7 +124,18 @@ The container listens on `:8080` and stores artifacts in the `/repo` volume. The
 `ENTRYPOINT` is the server, so any flags you append to `docker run ... hub` are
 passed straight to it.
 
+To serve HTTPS from the container, mount the certificate directory (the key must
+be readable by uid 65532):
+
+```bash
+docker run -d --name hub -p 443:8443 -v hub-repo:/repo -v /srv/hub-certs:/certs:ro hub \
+  -addr :8443 -tls-cert /certs/fullchain.pem -tls-key /certs/privkey.pem \
+  -user deployer -pass s3cret
+```
+
 ## Use from Maven
+
+The examples use plain HTTP on port 8080; with TLS, use `https://YOUR_HOST/`.
 
 **Consume** — in a project `pom.xml` or `~/.m2/settings.xml`:
 

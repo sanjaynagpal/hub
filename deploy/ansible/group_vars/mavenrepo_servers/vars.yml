@@ -34,8 +34,16 @@ mavenrepo_read_only: true
 #   via cmd/acmeclient -- see deploy/nginx/README.md. No CA-specific contract
 #   to confirm first (unlike the earlier REST-API design this replaced):
 #   ACME is a fixed spec, so this works against any conformant CA.
+# external: another process obtains and renews the certificate. The playbook
+#   only points mavenrepo at the two files below and checks them.
 mavenrepo_tls_mode: self_signed
 mavenrepo_self_signed_days: 825
+
+# external mode only. PEM chain (leaf first) and unencrypted key, both readable
+# by mavenrepo_system_user after every renewal. Replace each by renaming a new
+# file into place; mavenrepo picks it up without a restart.
+mavenrepo_external_cert_file: "{{ mavenrepo_cert_dir }}/fullchain.pem"
+mavenrepo_external_key_file: "{{ mavenrepo_cert_dir }}/privkey.pem"
 
 acme_directory_url: "https://ca.internal.example.com/acme/directory"
 

@@ -2,7 +2,8 @@
 
 This is the optional reverse-proxy setup. Hub can also terminate TLS itself
 (see "HTTPS" in the top-level README), which is what `deploy/ansible/` does.
-The certificate scripts and `cert-renew.timer` here are used by both.
+The playbook also uses `gen-self-signed-cert.sh` and `cert-renew.timer` from
+this directory.
 
 Terminates HTTPS at nginx and reverse-proxies to `mavenrepo` running on
 loopback. Certificates come from the internal CA over ACME (RFC 8555) via
@@ -16,10 +17,8 @@ REST API instead, which needed the actual request/response shape confirmed
 before it could be finished; that guesswork is gone now.
 
 For a fleet managed by Ansible (multiple hosts, per-host domain/secrets), use
-[`../ansible/`](../ansible/) instead of the manual steps below — it deploys
-these same files, templated per-host. This directory's manual steps are still
-the right reference for a single hand-installed box, or for understanding
-what the Ansible playbook is actually doing under the hood.
+[`../ansible/`](../ansible/) instead. It does not install nginx on the backend
+hosts; the manual steps below are for a single hand-installed box.
 
 ## Files
 
@@ -67,8 +66,7 @@ what the Ansible playbook is actually doing under the hood.
 - `acmeclient` reads `DOMAIN`/`ACME_DIRECTORY_URL`/`ACME_WEBROOT`/etc. from
   the environment (see `cmd/acmeclient/main.go`'s flag list for the full
   set, all overridable via `-flag` too), so the same binary can be copied
-  unmodified to every host — see `../ansible/` for how per-host values get
-  supplied via a templated systemd unit instead of hand-edits.
+  unmodified to every host.
 
 ## Testing with a self-signed cert (no CA involved)
 
