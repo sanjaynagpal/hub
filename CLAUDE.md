@@ -66,8 +66,8 @@ on method:
 
 - `GET`/`HEAD` → delegated straight to `http.FileServer(http.Dir(repoRoot))`
   (directory listing comes for free from the stdlib).
-- `PUT` → `handlePut`: writes the uploaded file, then triggers metadata
-  regeneration.
+- `PUT` → `handlePut`: streams the upload into `<root>/.hub-uploads/`
+  (`upload.go`), renames it into place, then triggers metadata regeneration.
 - `DELETE` → `handleDelete`: removes a file, then regenerates metadata if it
   was an artifact.
 
@@ -114,13 +114,16 @@ reload fails), and an optional `-http-addr` listener (`newPlainHandler`) for
 ACME challenges and the HTTPS redirect. `-acme-webroot` makes a missing
 certificate non-fatal at startup, for first issuance.
 
-`handlePut` holds `mu` while reading the body, so it bounds each read with
-`uploadIdleTimeout`. This relies on `statusWriter.Unwrap` — keep it on any
-`ResponseWriter` wrapper.
+`handlePut` reads the body without `mu` and takes it only to rename and
+regenerate. Each read is bounded by `uploadIdleTimeout`, which relies on
+`statusWriter.Unwrap` — keep it on any `ResponseWriter` wrapper. Anything that
+walks or serves the repo root must skip the staging directory (`repoFS`,
+`handleManifest`).
 
 `serve` also shuts down gracefully when its context ends (`run`): `onShutdown`
 closes the event streams, which would otherwise use up the whole timeout, and it
-takes `mu` last so a cut-off upload finishes removing its partial file.
+takes `uploadsInProgress` and `mu` last so a cut-off upload finishes removing
+its temp file.
 `health.go` serves `GET /-/hub/health` in both modes, before any auth check.
 
 ### Hub Proxy mode (`proxy.go`)

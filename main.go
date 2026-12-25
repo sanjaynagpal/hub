@@ -29,7 +29,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"flag"
-	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -142,6 +141,13 @@ func main() {
 		return
 	}
 
+	if *upstream == "" {
+		// Whatever is left from uploads that a crash interrupted.
+		if err := os.RemoveAll(filepath.Join(repoRoot, stagingDir)); err != nil {
+			log.Printf("clearing unfinished uploads: %v", err)
+		}
+	}
+
 	if *upstream != "" {
 		upstreamURL, err := url.Parse(*upstream)
 		if err != nil || (upstreamURL.Scheme != "http" && upstreamURL.Scheme != "https") || upstreamURL.Host == "" {
@@ -213,7 +219,7 @@ func serveUntilSignal(c serveConfig, handler http.Handler) error {
 
 // newHandler builds the HTTP handler. repoRoot must be set before calling.
 func newHandler(user, pass string, readAuth, readOnly, allowProxies bool) http.Handler {
-	fileServer := http.FileServer(http.Dir(repoRoot))
+	fileServer := http.FileServer(repoFS{http.Dir(repoRoot)})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHealthCheck(r) {
 			_, err := os.Stat(repoRoot)
@@ -326,67 +332,58 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, msg string, 
 
 func handlePut(w http.ResponseWriter, r *http.Request) {
 	full, ok := safePath(repoRoot, r.URL.Path)
-	if !ok {
+	if rel, err := filepath.Rel(repoRoot, full); !ok || err != nil || isStaging(rel) {
 		http.Error(w, "bad path", http.StatusBadRequest)
 		return
 	}
 	dir := filepath.Dir(full)
 	base := filepath.Base(full)
 
-	mu.Lock()
-	defer mu.Unlock()
-
 	// The server owns maven-metadata.xml. Ignore client uploads of it (and its
 	// checksums); regenerate from disk instead so metadata is always consistent.
 	if isMetadataName(base) {
+		mu.Lock()
+		defer mu.Unlock()
 		regenerateForDir(dir)
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
 
-	if immutableReleases && !strings.HasSuffix(filepath.Base(dir), "-SNAPSHOT") {
-		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
-			http.Error(w, "release already exists and cannot be overwritten", http.StatusConflict)
-			return
+	forbidden := func() bool {
+		if !immutableReleases || strings.HasSuffix(filepath.Base(dir), "-SNAPSHOT") {
+			return false
 		}
+		info, err := os.Stat(full)
+		return err == nil && info.Mode().IsRegular()
+	}
+	const conflict = "release already exists and cannot be overwritten"
+	if forbidden() { // refuse before reading the body
+		http.Error(w, conflict, http.StatusConflict)
+		return
 	}
 
+	uploadsInProgress.RLock()
+	defer uploadsInProgress.RUnlock()
+	tmp, ok := receiveUpload(w, r)
+	if !ok {
+		return
+	}
+	defer os.Remove(tmp) // a no-op once renamed
+
+	mu.Lock()
+	defer mu.Unlock()
+	if forbidden() { // another upload may have landed meanwhile
+		http.Error(w, conflict, http.StatusConflict)
+		return
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "could not create directory", err)
 		return
 	}
-	f, err := os.Create(full)
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "could not create file", err)
+	if err := renameRetry(tmp, full); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "could not store file", err)
 		return
 	}
-
-	body := io.Reader(r.Body)
-	if maxUploadSize > 0 {
-		body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	}
-	// mu is held while the body streams in, so a client that stops sending
-	// must not be allowed to block every other write.
-	rc := http.NewResponseController(w)
-	body = &idleTimeoutReader{r: body, rc: rc}
-	if _, err := io.Copy(f, body); err != nil {
-		f.Close()
-		os.Remove(full) // don't leave a partial/truncated file behind
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
-			return
-		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeError(w, r, http.StatusRequestTimeout, "upload stalled", err)
-			return
-		}
-		writeError(w, r, http.StatusInternalServerError, "upload failed", err)
-		return
-	}
-	f.Close()
-	// Clear the deadline so it can't cut off the rest of this request. (On
-	// failure it stays, bounding the server's drain of the unread body.)
-	_ = rc.SetReadDeadline(time.Time{})
 
 	// Regenerate metadata for the version dir (snapshot) and the artifact dir.
 	if !isChecksumOrSig(base) {
@@ -395,27 +392,13 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// uploadIdleTimeout is the longest a PUT body may go without delivering any
-// data. A var so tests can shorten it.
-var uploadIdleTimeout = 60 * time.Second
-
-// idleTimeoutReader pushes the connection's read deadline out before each
-// read, bounding the gap between chunks but not the upload as a whole.
-type idleTimeoutReader struct {
-	r  io.Reader
-	rc *http.ResponseController
-}
-
-func (t *idleTimeoutReader) Read(p []byte) (int, error) {
-	// Unsupported by some ResponseWriters (httptest.ResponseRecorder); the
-	// upload then simply has no idle bound.
-	_ = t.rc.SetReadDeadline(time.Now().Add(uploadIdleTimeout))
-	return t.r.Read(p)
-}
-
 func handleDelete(w http.ResponseWriter, r *http.Request) {
 	full, ok := safePath(repoRoot, r.URL.Path)
 	if !ok {
+		http.Error(w, "bad path", http.StatusBadRequest)
+		return
+	}
+	if rel, err := filepath.Rel(repoRoot, full); err != nil || isStaging(rel) {
 		http.Error(w, "bad path", http.StatusBadRequest)
 		return
 	}
@@ -649,6 +632,9 @@ func handleManifest(w http.ResponseWriter, r *http.Request, user, pass string) {
 			return ignoreNotExist(err)
 		}
 		if d.IsDir() {
+			if d.Name() == stagingDir && filepath.Dir(path) == repoRoot {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		info, err := d.Info()
