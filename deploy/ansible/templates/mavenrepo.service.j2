@@ -6,10 +6,13 @@ After=network.target
 Type=simple
 User={{ mavenrepo_system_user }}
 Group={{ mavenrepo_system_group }}
-ExecStart={{ mavenrepo_install_dir }}/bin/mavenrepo -addr 127.0.0.1:{{ mavenrepo_bind_port }} -root {{ mavenrepo_data_dir }}{{ '' if mavenrepo_read_only else ' -user ' + mavenrepo_deploy_user + ' -pass-file ' + mavenrepo_install_dir + '/secrets/pass' }}{{ ' -read-auth' if mavenrepo_read_auth else '' }}{{ ' -read-only' if mavenrepo_read_only else '' }}
+ExecStart={{ mavenrepo_install_dir }}/bin/mavenrepo -addr :{{ mavenrepo_https_port }} -root {{ mavenrepo_data_dir }} -tls-cert {{ mavenrepo_cert_dir }}/fullchain.pem -tls-key {{ mavenrepo_cert_dir }}/privkey.pem -http-addr :{{ mavenrepo_http_port }} -hsts-max-age {{ mavenrepo_hsts_max_age }}{{ ' -acme-webroot ' + mavenrepo_acme_webroot if mavenrepo_tls_mode == 'acme' else '' }}{{ '' if mavenrepo_read_only else ' -user ' + mavenrepo_deploy_user + ' -pass-file ' + mavenrepo_install_dir + '/secrets/pass' }}{{ ' -read-auth' if mavenrepo_read_auth else '' }}{{ ' -read-only' if mavenrepo_read_only else '' }}
 Restart=on-failure
 RestartSec=2
 
+# Lets the non-root service bind ports 80/443.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

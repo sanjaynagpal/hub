@@ -11,11 +11,12 @@
 #
 # Usage: ./gen-self-signed-cert.sh [domain] [days]
 #   domain defaults to "localhost", days defaults to 365.
+#   Set CERT_DIR to write somewhere other than /etc/nginx/certs/<domain>.
 set -euo pipefail
 
 DOMAIN="${1:-localhost}"
 DAYS="${2:-365}"
-CERT_DIR="/etc/nginx/certs/$DOMAIN"
+CERT_DIR="${CERT_DIR:-/etc/nginx/certs/$DOMAIN}"
 
 mkdir -p "$CERT_DIR"
 umask 077
@@ -29,5 +30,5 @@ openssl req -x509 -nodes -newkey rsa:2048 -days "$DAYS" \
 chmod 600 "$CERT_DIR/privkey.pem"
 
 echo "Self-signed cert for '$DOMAIN' written to $CERT_DIR (valid $DAYS days)."
-echo "Run: nginx -t && systemctl reload nginx  # (or just start nginx) to pick it up."
+echo "Behind nginx: nginx -t && systemctl reload nginx. Hub re-reads it by itself."
 echo "This cert is untrusted by design -- clients need -k/--insecure or an explicit trust override."

@@ -5,6 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Runs as mavenrepo so the server can read the key it writes. No reload
+# command: mavenrepo picks up a renewed certificate by itself.
+User={{ mavenrepo_system_user }}
+Group={{ mavenrepo_system_group }}
+Environment=CERT_DIR={{ mavenrepo_cert_dir }}
+Environment=ACME_WEBROOT={{ mavenrepo_acme_webroot }}
+Environment=ACME_ACCOUNT_KEY_FILE={{ mavenrepo_tls_dir }}/acme-account.key
+Environment=RELOAD_CMD=
 Environment=DOMAIN={{ mavenrepo_domain }}
 Environment=ACME_DIRECTORY_URL={{ acme_directory_url }}
 Environment=ACME_RENEW_BEFORE_DAYS={{ acme_renew_before_days }}
@@ -14,7 +22,7 @@ Environment=ACME_FORCE_RENEW=true
 {% endif %}
 {% if acme_eab_kid | length > 0 %}
 Environment=ACME_EAB_KID={{ acme_eab_kid }}
-Environment=ACME_EAB_HMAC_KEY_FILE=/etc/nginx/certs/acme-eab-key
+Environment=ACME_EAB_HMAC_KEY_FILE={{ mavenrepo_tls_dir }}/acme-eab-key
 {% endif %}
 {% if acme_notify_cmd | length > 0 %}
 Environment=NOTIFY_CMD={{ acme_notify_cmd }}

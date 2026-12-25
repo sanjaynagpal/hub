@@ -1,7 +1,17 @@
 ---
 mavenrepo_domain: mvn-dev-repo.slab.com
 
-mavenrepo_bind_port: 8080
+# mavenrepo terminates TLS itself. The HTTP port only redirects to HTTPS and
+# answers ACME challenges.
+mavenrepo_https_port: 443
+mavenrepo_http_port: 80
+mavenrepo_hsts_max_age: 4320h
+mavenrepo_tls_dir: /etc/mavenrepo/tls
+mavenrepo_cert_dir: "{{ mavenrepo_tls_dir }}/{{ mavenrepo_domain }}"
+mavenrepo_acme_webroot: /var/lib/mavenrepo/acme-challenge
+# Earlier deployments ran nginx in front, which holds ports 80/443. Set false if
+# nginx on this host serves something else (it must not be using those ports).
+mavenrepo_disable_nginx: true
 mavenrepo_install_dir: /opt/mavenrepo
 mavenrepo_data_dir: /var/lib/mavenrepo/repo
 mavenrepo_system_user: mavenrepo
@@ -12,9 +22,7 @@ mavenrepo_read_auth: false
 # management (rotation, distribution to every developer/CI job, revocation)
 # doesn't pay for itself at this repo's actual write volume -- an operator
 # publishing an occasional vetted artifact. So PUT/DELETE stay switched off
-# entirely, both at mavenrepo (-read-only, rejects regardless of credentials)
-# and at nginx (limit_except in mavenrepo.conf.j2, belt and suspenders against
-# app-level config drift). Writes only ever happen through this Ansible
+# entirely (-read-only, rejects regardless of credentials). Writes only ever happen through this Ansible
 # control node placing files directly and then running `mavenrepo -regen` to
 # rebuild metadata (see publish-artifact.yml). Only flip this to false if
 # `mvn deploy` credential management stops being the harder problem.
@@ -57,9 +65,10 @@ acme_force_renew: false
 # Shell command run on renewal_upcoming/renewal_succeeded/renewal_failed,
 # with NOTIFY_EVENT/NOTIFY_DOMAIN/NOTIFY_MESSAGE/NOTIFY_DAYS_REMAINING/
 # NOTIFY_EXPIRES_AT set -- e.g. a curl to a Slack webhook, `mail`, `logger`.
-# Left empty by default (no notifications sent). If the command needs a
+# Left empty by default (no notifications sent). It runs as
+# mavenrepo_system_user. If the command needs a
 # secret (a webhook URL, an API token), don't embed it here -- have the
-# command source it from a root-owned file instead, the same way
+# command source it from a file only that user can read instead, the same way
 # mavenrepo's write password uses -pass-file rather than -pass on the
 # command line.
 acme_notify_cmd: ""

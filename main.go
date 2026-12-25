@@ -15,6 +15,7 @@
 //
 // Build:  go build -o mavenrepo .
 // Run:    ./mavenrepo -addr :8080 -root /opt/maven-repo -user deployer -pass s3cret
+// HTTPS:  ./mavenrepo -addr :443 -tls-cert fullchain.pem -tls-key privkey.pem (see tls.go)
 package main
 
 import (
@@ -72,8 +73,25 @@ func main() {
 	mirror := flag.Bool("mirror", false, "requires -upstream: eagerly pull and keep a complete copy of the upstream, not just what's requested (a Hub Mirror, vs. a lazily-caching Hub Proxy)")
 	mirrorConcurrency := flag.Int("mirror-concurrency", 8, "requires -mirror: how many files to fetch in parallel during a full sync pass")
 	accessLog := flag.Bool("access-log", true, "log one line per request (remote addr, method, path, status, bytes, duration) -- turn off if something already sits in front of Hub and logs access (e.g. nginx)")
+	tlsCert := flag.String("tls-cert", "", "path to a PEM certificate chain; with -tls-key, serve HTTPS on -addr. Re-read when the file changes, so renewal needs no restart")
+	tlsKey := flag.String("tls-key", "", "path to the PEM private key for -tls-cert")
+	httpAddr := flag.String("http-addr", "", "with TLS: also listen for plain HTTP on this address, redirecting to HTTPS")
+	acmeWebroot := flag.String("acme-webroot", "", "with -http-addr: serve ACME HTTP-01 challenges from <dir>/.well-known/acme-challenge/, and allow starting before the certificate exists")
+	hstsMaxAge := flag.Duration("hsts-max-age", 0, "with TLS: send Strict-Transport-Security with this max-age, e.g. 4320h (0 = no header)")
 	flag.Parse()
 	maxUploadSize = *maxUploadFlag
+
+	listen := serveConfig{
+		addr:        *addr,
+		certFile:    *tlsCert,
+		keyFile:     *tlsKey,
+		httpAddr:    *httpAddr,
+		acmeWebroot: *acmeWebroot,
+		hstsMaxAge:  *hstsMaxAge,
+	}
+	if err := listen.validate(); err != nil {
+		log.Fatal(err)
+	}
 
 	abs, err := filepath.Abs(*root)
 	if err != nil {
@@ -139,13 +157,7 @@ func main() {
 		if *accessLog {
 			handler = accessLogMiddleware(handler)
 		}
-		srv := &http.Server{
-			Addr:              *addr,
-			Handler:           handler,
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		log.Fatal(srv.ListenAndServe())
+		log.Fatal(serve(listen, handler))
 	}
 
 	resolvedPass, err := resolvePassword(*pass, *passFile)
@@ -162,19 +174,7 @@ func main() {
 	if *accessLog {
 		handler = accessLogMiddleware(handler)
 	}
-	srv := &http.Server{
-		Addr:    *addr,
-		Handler: handler,
-		// ReadHeaderTimeout guards against slowloris-style connections that
-		// trickle headers in to hold a connection open indefinitely.
-		// ReadTimeout/WriteTimeout are deliberately left unset: they'd bound
-		// the *entire* request/response duration, which would cap large
-		// artifact uploads/downloads on a slow connection well below
-		// -max-upload-size's actual byte limit.
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	log.Fatal(srv.ListenAndServe())
+	log.Fatal(serve(listen, handler))
 }
 
 // newHandler builds the HTTP handler. repoRoot must be set before calling.
@@ -235,6 +235,10 @@ func (sw *statusWriter) Write(b []byte) (int, error) {
 	sw.bytes += int64(n)
 	return n, err
 }
+
+// Unwrap lets http.ResponseController reach the underlying writer, which
+// handlePut needs to set read deadlines.
+func (sw *statusWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
 
 func (sw *statusWriter) Flush() {
 	if f, ok := sw.ResponseWriter.(http.Flusher); ok {
@@ -312,6 +316,10 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 	if maxUploadSize > 0 {
 		body = http.MaxBytesReader(w, r.Body, maxUploadSize)
 	}
+	// mu is held while the body streams in, so a client that stops sending
+	// must not be allowed to block every other write.
+	rc := http.NewResponseController(w)
+	body = &idleTimeoutReader{r: body, rc: rc}
 	if _, err := io.Copy(f, body); err != nil {
 		f.Close()
 		os.Remove(full) // don't leave a partial/truncated file behind
@@ -319,16 +327,41 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeError(w, r, http.StatusRequestTimeout, "upload stalled", err)
+			return
+		}
 		writeError(w, r, http.StatusInternalServerError, "upload failed", err)
 		return
 	}
 	f.Close()
+	// Clear the deadline so it can't cut off the rest of this request. (On
+	// failure it stays, bounding the server's drain of the unread body.)
+	_ = rc.SetReadDeadline(time.Time{})
 
 	// Regenerate metadata for the version dir (snapshot) and the artifact dir.
 	if !isChecksumOrSig(base) {
 		regenerateForArtifact(full)
 	}
 	w.WriteHeader(http.StatusCreated)
+}
+
+// uploadIdleTimeout is the longest a PUT body may go without delivering any
+// data. A var so tests can shorten it.
+var uploadIdleTimeout = 60 * time.Second
+
+// idleTimeoutReader pushes the connection's read deadline out before each
+// read, bounding the gap between chunks but not the upload as a whole.
+type idleTimeoutReader struct {
+	r  io.Reader
+	rc *http.ResponseController
+}
+
+func (t *idleTimeoutReader) Read(p []byte) (int, error) {
+	// Unsupported by some ResponseWriters (httptest.ResponseRecorder); the
+	// upload then simply has no idle bound.
+	_ = t.rc.SetReadDeadline(time.Now().Add(uploadIdleTimeout))
+	return t.r.Read(p)
 }
 
 func handleDelete(w http.ResponseWriter, r *http.Request) {

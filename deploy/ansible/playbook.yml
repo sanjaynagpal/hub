@@ -1,6 +1,6 @@
 ---
-# Deploys mavenrepo (as a systemd service on loopback) + nginx (TLS
-# termination + reverse proxy) to every host in the mavenrepo_servers group.
+# Deploys mavenrepo (a systemd service that terminates TLS itself) to every
+# host in the mavenrepo_servers group.
 # See README.md in this directory for variables, vault setup, and how to run.
 
 - name: Cross-compile the mavenrepo binary for the fleet's architecture
@@ -44,7 +44,7 @@
       changed_when: true
       when: mavenrepo_tls_mode == 'acme'
 
-- name: Deploy mavenrepo behind an nginx TLS front
+- name: Deploy mavenrepo
   hosts: mavenrepo_servers
   become: true
 
@@ -54,11 +54,6 @@
         name: mavenrepo
         state: restarted
         daemon_reload: true
-
-    - name: reload nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: reloaded
 
   tasks:
     - name: Create mavenrepo system group
@@ -114,6 +109,107 @@
         mode: "0755"
       notify: restart mavenrepo
 
+    # ---- TLS material: must be in place before mavenrepo (re)starts --------
+    - name: Create the TLS cert directory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ mavenrepo_system_user }}"
+        group: "{{ mavenrepo_system_group }}"
+        mode: "0750"
+      loop:
+        - "{{ mavenrepo_tls_dir }}"
+        - "{{ mavenrepo_cert_dir }}"
+
+    # Hosts deployed when nginx terminated TLS keep their certificate and ACME
+    # account, so clients that trusted the old certificate still do.
+    # The marker makes this a one-time migration: without it, deleting a
+    # certificate to force a reissue would just bring the old one back.
+    - name: Check whether TLS files were already migrated
+      ansible.builtin.stat:
+        path: "{{ mavenrepo_tls_dir }}/.migrated"
+      register: tls_migrated
+
+    - name: Look for TLS files left by an earlier nginx-fronted deployment
+      ansible.builtin.stat:
+        path: "{{ item.src }}"
+      loop:
+        - { src: "/etc/nginx/certs/{{ mavenrepo_domain }}/fullchain.pem", dest: "{{ mavenrepo_cert_dir }}/fullchain.pem" }
+        - { src: "/etc/nginx/certs/{{ mavenrepo_domain }}/privkey.pem", dest: "{{ mavenrepo_cert_dir }}/privkey.pem" }
+        - { src: /etc/nginx/certs/acme-account.key, dest: "{{ mavenrepo_tls_dir }}/acme-account.key" }
+      register: legacy_tls
+
+    - name: Carry those files over (never overwriting newer ones)
+      ansible.builtin.copy:
+        src: "{{ item.item.src }}"
+        dest: "{{ item.item.dest }}"
+        remote_src: true
+        force: false
+      loop: "{{ legacy_tls.results }}"
+      when: not tls_migrated.stat.exists and item.stat.exists
+
+    - name: Generate a self-signed cert
+      ansible.builtin.script:
+        cmd: "{{ playbook_dir }}/../nginx/gen-self-signed-cert.sh {{ mavenrepo_domain }} {{ mavenrepo_self_signed_days }}"
+        creates: "{{ mavenrepo_cert_dir }}/fullchain.pem"
+      environment:
+        CERT_DIR: "{{ mavenrepo_cert_dir }}"
+      when: mavenrepo_tls_mode == 'self_signed'
+
+    - name: Let mavenrepo read its certificate and key
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: "{{ mavenrepo_system_user }}"
+        group: "{{ mavenrepo_system_group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ mavenrepo_cert_dir }}/fullchain.pem", mode: "0644" }
+        - { path: "{{ mavenrepo_cert_dir }}/privkey.pem", mode: "0600" }
+      # In acme mode on a new host, neither file exists until the seed below.
+      register: cert_perms
+      failed_when: cert_perms is failed and mavenrepo_tls_mode == 'self_signed'
+
+    - name: Fix ownership of a carried-over ACME account key
+      ansible.builtin.file:
+        path: "{{ mavenrepo_tls_dir }}/acme-account.key"
+        owner: "{{ mavenrepo_system_user }}"
+        group: "{{ mavenrepo_system_group }}"
+        mode: "0600"
+      when: not tls_migrated.stat.exists and legacy_tls.results[2].stat.exists
+
+    - name: Record that the migration ran
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ mavenrepo_tls_dir }}/.migrated"
+        force: false
+        mode: "0644"
+
+    - name: Create the ACME HTTP-01 webroot
+      ansible.builtin.file:
+        path: "{{ mavenrepo_acme_webroot }}"
+        state: directory
+        owner: "{{ mavenrepo_system_user }}"
+        group: "{{ mavenrepo_system_group }}"
+        mode: "0755"
+      when: mavenrepo_tls_mode == 'acme'
+
+    # ---- free ports 80/443 ------------------------------------------------
+    - name: Check which services exist
+      ansible.builtin.service_facts:
+
+    - name: Stop and disable nginx, which used to hold ports 80/443
+      ansible.builtin.systemd:
+        name: nginx
+        state: stopped
+        enabled: false
+      when: mavenrepo_disable_nginx and 'nginx.service' in ansible_facts.services
+
+    - name: Remove the old mavenrepo nginx vhost
+      ansible.builtin.file:
+        path: /etc/nginx/conf.d/mavenrepo.conf
+        state: absent
+
+    # ---- mavenrepo ---------------------------------------------------------
     - name: Install the mavenrepo systemd unit
       ansible.builtin.template:
         src: mavenrepo.service.j2
@@ -128,53 +224,21 @@
         enabled: true
         daemon_reload: true
 
-    - name: Install nginx
-      ansible.builtin.package:
-        name: nginx
-        state: present
+    # The ACME challenge is answered by mavenrepo itself, so it must be running
+    # the current unit before a certificate can be requested.
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
 
-    - name: Create the TLS cert directory
-      ansible.builtin.file:
-        path: "/etc/nginx/certs/{{ mavenrepo_domain }}"
-        state: directory
-        owner: root
-        group: root
-        mode: "0750"
-
-    - name: Deploy the nginx vhost
-      ansible.builtin.template:
-        src: mavenrepo.conf.j2
-        dest: /etc/nginx/conf.d/mavenrepo.conf
-        mode: "0644"
-      notify: reload nginx
-
-    # ---- TLS: self-signed (default until the internal CA's ACME endpoint is confirmed) ----
-    - name: Generate a self-signed cert
-      ansible.builtin.script:
-        cmd: "{{ playbook_dir }}/../nginx/gen-self-signed-cert.sh {{ mavenrepo_domain }} {{ mavenrepo_self_signed_days }}"
-        creates: "/etc/nginx/certs/{{ mavenrepo_domain }}/fullchain.pem"
-      when: mavenrepo_tls_mode == 'self_signed'
-      notify: reload nginx
-
-    # ---- TLS: ACME (RFC 8555) against the internal CA ----
+    # ---- TLS: ACME (RFC 8555) against the internal CA ----------------------
     # Unlike a bespoke REST contract, ACME needs no CA-specific integration
     # work to confirm -- acmeclient (cmd/acmeclient) speaks the spec directly.
     # EAB (external account binding) is only required by some private CAs.
-    - name: Create the ACME HTTP-01 webroot
-      ansible.builtin.file:
-        path: /var/www/acme-challenge
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
-      when: mavenrepo_tls_mode == 'acme'
-
     - name: Install the EAB HMAC key, if the CA requires external account binding
       ansible.builtin.copy:
         content: "{{ acme_eab_hmac_key }}"
-        dest: /etc/nginx/certs/acme-eab-key
-        owner: root
-        group: root
+        dest: "{{ mavenrepo_tls_dir }}/acme-eab-key"
+        owner: "{{ mavenrepo_system_user }}"
+        group: "{{ mavenrepo_system_group }}"
         mode: "0600"
       when: mavenrepo_tls_mode == 'acme' and acme_eab_kid | length > 0
       no_log: true
@@ -183,7 +247,7 @@
       ansible.builtin.copy:
         src: acmeclient-linux-amd64
         dest: /usr/local/bin/acmeclient
-        mode: "0750"
+        mode: "0755"
       when: mavenrepo_tls_mode == 'acme'
 
     - name: Install the cert-renew systemd unit (per-host domain/directory URL)
@@ -200,17 +264,13 @@
         mode: "0644"
       when: mavenrepo_tls_mode == 'acme'
 
+    # A no-op if a current certificate is already installed.
     - name: Seed the initial ACME-issued cert
-      ansible.builtin.command: /usr/local/bin/acmeclient
-      args:
-        creates: "/etc/nginx/certs/{{ mavenrepo_domain }}/fullchain.pem"
-      environment:
-        DOMAIN: "{{ mavenrepo_domain }}"
-        ACME_DIRECTORY_URL: "{{ acme_directory_url }}"
-        ACME_EAB_KID: "{{ acme_eab_kid }}"
-        ACME_EAB_HMAC_KEY_FILE: "{{ '/etc/nginx/certs/acme-eab-key' if acme_eab_kid | length > 0 else '' }}"
+      ansible.builtin.systemd:
+        name: cert-renew.service
+        state: started
+        daemon_reload: true
       when: mavenrepo_tls_mode == 'acme'
-      notify: reload nginx
 
     - name: Enable the cert-renew timer
       ansible.builtin.systemd:
@@ -219,12 +279,6 @@
         enabled: true
         daemon_reload: true
       when: mavenrepo_tls_mode == 'acme'
-
-    - name: Enable and start nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: started
-        enabled: true
 
 # ---- Optional: TCP-passthrough load balancer -------------------------------
 # Matches zero hosts (and does nothing) unless the mavenrepo_lb group is

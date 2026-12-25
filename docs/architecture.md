@@ -50,11 +50,10 @@ flowchart LR
     end
 
     subgraph "mvn-dev-repo.slab.com"
-        nginx["nginx<br/>TLS termination + reverse proxy<br/>GET/HEAD only enforced"]
-        mavenrepo["mavenrepo (Go binary)<br/>systemd service, loopback-bound<br/>-read-only"]
+        mavenrepo["mavenrepo (Go binary)<br/>systemd service, TLS on 443<br/>-read-only"]
         disk[("Repository filesystem<br/>/var/lib/mavenrepo/repo")]
         acmeclient["acmeclient<br/>cert-renew.timer, daily"]
-        certs[("TLS cert files<br/>/etc/nginx/certs/...")]
+        certs[("TLS cert files<br/>/etc/mavenrepo/tls/...")]
     end
 
     subgraph "Ansible control node"
@@ -65,16 +64,15 @@ flowchart LR
     ca["Internal CA<br/>ACME (RFC 8555) endpoint"]
     notify["Notification hook<br/>(-notify-cmd, e.g. Slack)"]
 
-    dev -- "HTTPS GET" --> nginx
-    nginx -- "HTTP GET (loopback)" --> mavenrepo
+    dev -- "HTTPS GET" --> mavenrepo
     mavenrepo -- "read" --> disk
-    nginx -- "reads" --> certs
+    mavenrepo -- "reads, reloads on change" --> certs
 
     operator -- "downloads artifact, runs playbook" --> playbook
     playbook -- "SSH: copy files, run mavenrepo -regen" --> disk
 
     acmeclient -- "checks expiry; HTTP-01 challenge + issuance" --> ca
-    acmeclient -- "writes cert, reloads nginx" --> certs
+    acmeclient -- "writes cert" --> certs
     acmeclient -- "renewal_upcoming / _succeeded / _failed" --> notify
 ```
 
@@ -107,7 +105,10 @@ Relevant flags for this deployment:
 
 | Flag | Value here | Purpose |
 |---|---|---|
-| `-addr` | `127.0.0.1:8080` | Loopback only — nginx is the sole entry point |
+| `-addr` | `:443` | HTTPS listener |
+| `-tls-cert` / `-tls-key` | under `/etc/mavenrepo/tls/` | Certificate and key, re-read when they change |
+| `-http-addr` | `:80` | Redirect to HTTPS, plus ACME challenges in `acme` mode |
+| `-hsts-max-age` | `4320h` | `Strict-Transport-Security` |
 | `-root` | `/var/lib/mavenrepo/repo` | Repository filesystem root |
 | `-read-only` | set | Reject `PUT`/`DELETE` with 405, regardless of credentials |
 | `-regen <dir>` | invoked by Ansible, not the running service | One-shot metadata rebuild for a version directory; exits without starting a server |
@@ -117,19 +118,18 @@ Relevant flags for this deployment:
 `-read-only` there is no write path for them to guard, so this deployment
 provisions no write credentials at all.
 
-### 4.2 nginx
+### 4.2 TLS termination
 
-TLS termination + reverse proxy in front of `mavenrepo`. Config is templated
-per-host (`deploy/ansible/templates/mavenrepo.conf.j2`):
+The server terminates TLS itself (`tls.go`); there is no reverse proxy.
 
-- TLS 1.2/1.3, Mozilla "intermediate" cipher list, HSTS.
-- `client_max_body_size 500m` + `proxy_request_buffering off` (large
-  artifacts stream through rather than buffering to disk — relevant even in
-  read-only mode for large `GET` responses, and kept in case a host is later
-  flipped to accept writes).
-- `limit_except GET HEAD { deny all; }`, applied whenever
-  `mavenrepo_read_only: true` — enforces the same policy as `-read-only`
-  independently, at the layer that terminates external connections. See §6.
+- TLS 1.2 minimum with Go's default cipher suites, HTTP/2, HSTS.
+- The certificate is re-read when its files change, so renewal needs no
+  restart or reload. A failed reload keeps the previous certificate.
+- The port 80 listener only redirects and serves ACME challenges; it never
+  touches the repository.
+- The service runs as non-root with `CAP_NET_BIND_SERVICE` for ports 80/443.
+- Trade-off: the process exposed to the network is also the one with access to
+  the repository files.
 
 ### 4.3 Metadata regeneration (shared core logic)
 
@@ -173,9 +173,9 @@ host would need to think about more carefully.
 
 | File | Role |
 |---|---|
-| `playbook.yml` | Cross-compiles `linux/amd64` locally, installs the binary + systemd unit under a dedicated non-root `mavenrepo` system user, installs/configures nginx, provisions TLS (`self_signed` or `acme`, see §4.5/§7) |
+| `playbook.yml` | Cross-compiles `linux/amd64` locally, installs the binary + systemd unit under a dedicated non-root `mavenrepo` system user, provisions TLS (`self_signed` or `acme`, see §4.5/§7) |
 | `publish-artifact.yml` | The operator's actual artifact-publishing workflow (§5) |
-| `templates/*.j2` | systemd units (`mavenrepo`, `cert-renew`) + nginx vhost, parameterized per-host |
+| `templates/*.j2` | systemd units (`mavenrepo`, `cert-renew`) + LB config, parameterized per-host |
 | `group_vars/mavenrepo_servers/vars.yml` | Non-secret host config, including `mavenrepo_read_only: true` and the `acme_*` renewal/notification settings |
 | `group_vars/mavenrepo_servers/vault.yml.example` | Template for vaulted secrets — unused for this host in its current (read-only, self-signed) configuration |
 
@@ -183,9 +183,8 @@ host would need to think about more carefully.
 
 Independent single-file Go binary (`cmd/acmeclient/main.go`), same
 stdlib-only discipline as `mavenrepo` itself, but a separate build/binary —
-`mavenrepo` has no TLS of its own and is never expected to. Run daily via
-`cert-renew.timer` (systemd), it owns the certificate files nginx's
-`ssl_certificate`/`ssl_certificate_key` point at (§4.2).
+Run daily via `cert-renew.timer` (systemd) as the `mavenrepo` user, it owns the
+certificate files the server reads (§4.2).
 
 | Behavior | Detail |
 |---|---|
@@ -248,10 +247,10 @@ happens through a human-initiated playbook run — appropriate given the
 expected frequency, but worth revisiting if publish volume grows enough that
 this becomes a bottleneck.
 
-**Enforcement is defense-in-depth, not single-layer**: `-read-only` at the
-application and `limit_except GET HEAD` at nginx are independent — either
-one failing (a config regression, a flag dropped from a unit file) doesn't
-by itself open a write path.
+**Enforcement is single-layer**: `-read-only` is the only thing that blocks
+writes. The earlier nginx front added an independent `limit_except GET HEAD`;
+that went away when the server took over TLS. With the flag dropped from the
+unit file, writes would be open, since no write credentials are provisioned.
 
 ## 7. Known gaps / open items
 
@@ -310,14 +309,15 @@ by itself open a write path.
 
 | Path | What |
 |---|---|
+| `tls.go`, `tls_test.go` | HTTPS listener, certificate reload, HTTP redirect and ACME challenges |
 | `main.go`, `main_test.go` | The server (standalone/hub mode — what this deployment runs) |
 | `proxy.go`, `proxy_test.go` | Hub Proxy/Mirror mode (`-upstream`/`-mirror`) — not used by this deployment, see §2 |
-| `cmd/acmeclient/` | Minimal stdlib-only ACME (RFC 8555) client that provisions the nginx front's TLS cert from the internal CA |
+| `cmd/acmeclient/` | Minimal stdlib-only ACME (RFC 8555) client that provisions the server's TLS cert from the internal CA |
 | `README.md` | User-facing usage, flags, build/run instructions |
 | `docs/maven-repo-runbook.md` | Broader comparison vs. Jetty/Nexus — background for scope decisions |
 | `docs/architecture.md` | This document |
 | `docs/operator-runbook.md` | Task-oriented setup/ops guide for this deployment |
 | `docs/acme-protocol.md` | Protocol-level reference for ACME (RFC 8555) itself |
 | `Dockerfile` | Containerized build (alternative to the systemd deployment described here) |
-| `deploy/nginx/` | Manual/single-host nginx + TLS reference and scripts |
+| `deploy/nginx/` | Optional nginx reverse-proxy setup, plus certificate scripts and timer |
 | `deploy/ansible/` | Fleet deployment + artifact-publish automation |

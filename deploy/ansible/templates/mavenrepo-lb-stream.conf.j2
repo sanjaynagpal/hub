@@ -1,7 +1,6 @@
 # Managed by Ansible -- TCP-passthrough load balancer in front of the
 # mavenrepo_servers backend hosts. TLS is NOT terminated here: each backend's
-# own nginx (templates/mavenrepo.conf.j2) still does that and still enforces
-# `limit_except GET HEAD`. This block only picks a healthy backend and
+# mavenrepo does that itself and enforces -read-only. This block only picks a healthy backend and
 # proxies the raw TCP/TLS bytes through untouched -- the backend still sees
 # the real client's TLS handshake and serves the same cert it always did.
 #

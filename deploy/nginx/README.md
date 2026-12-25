@@ -1,5 +1,9 @@
 # nginx + ACME TLS in front of mavenrepo
 
+This is the optional reverse-proxy setup. Hub can also terminate TLS itself
+(see "HTTPS" in the top-level README), which is what `deploy/ansible/` does.
+The certificate scripts and `cert-renew.timer` here are used by both.
+
 Terminates HTTPS at nginx and reverse-proxies to `mavenrepo` running on
 loopback. Certificates come from the internal CA over ACME (RFC 8555) via
 `cmd/acmeclient` (in this repo's root, alongside `mavenrepo` — build with
