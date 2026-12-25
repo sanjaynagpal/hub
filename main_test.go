@@ -443,6 +443,80 @@ func TestCompareVersion(t *testing.T) {
 	}
 }
 
+func TestCompareVersionMavenOrder(t *testing.T) {
+	// Ascending: each must sort before every later one.
+	ordered := []string{
+		"1.0-alpha-1", "1.0-a2", "1.0-beta", "1.0-M1", "1.0-M2", "1.0-rc1", "1.0-RC2", "1.0-rc10",
+		"1.0-SNAPSHOT", "1.0", "1.0-sp1", "1.0-xyz", "1.0.1", "1.1-rc1", "1.1", "20240101120000",
+	}
+	for i, a := range ordered {
+		for _, b := range ordered[i+1:] {
+			if compareVersion(a, b) != -1 || compareVersion(b, a) != 1 {
+				t.Errorf("want %s < %s, got %d and %d", a, b, compareVersion(a, b), compareVersion(b, a))
+			}
+		}
+	}
+	for _, same := range []string{"1", "1.0.0", "1.0.0.Final", "1.0-ga", "1.0.RELEASE"} {
+		if c := compareVersion(same, "1.0"); c != 0 {
+			t.Errorf("compareVersion(%q, \"1.0\") = %d, want 0", same, c)
+		}
+	}
+}
+
+func TestDeleteRegeneratesMetadata(t *testing.T) {
+	srv := newTestServer(t)
+	del := func(path string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodDelete, srv.URL+"/"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth("deployer", "s3cret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE %s: got %d, want 204", path, resp.StatusCode)
+		}
+	}
+	read := func(path string) string {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(path)))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	const artifact = "com/example/lib/maven-metadata.xml"
+	const snapshot = "com/example/lib/2.0-SNAPSHOT/maven-metadata.xml"
+	mustPut(t, srv.URL, "com/example/lib/1.0/lib-1.0.jar", "a")
+	mustPut(t, srv.URL, "com/example/lib/2.0-SNAPSHOT/lib-2.0-20260101.000000-1.jar", "b")
+	mustPut(t, srv.URL, "com/example/lib/2.0-SNAPSHOT/lib-2.0-20260102.000000-2.jar", "c")
+
+	del("com/example/lib/2.0-SNAPSHOT/lib-2.0-20260102.000000-2.jar")
+	if md := read(snapshot); !strings.Contains(md, "20260101.000000-1") || strings.Contains(md, "20260102") {
+		t.Errorf("snapshot metadata should fall back to build 1:\n%s", md)
+	}
+
+	del("com/example/lib/2.0-SNAPSHOT/lib-2.0-20260101.000000-1.jar")
+	for _, p := range []string{snapshot, snapshot + ".md5", snapshot + ".sha1"} {
+		if read(p) != "" {
+			t.Errorf("%s should be gone", p)
+		}
+	}
+	if md := read(artifact); strings.Contains(md, "2.0-SNAPSHOT") || !strings.Contains(md, "<latest>1.0</latest>") {
+		t.Errorf("artifact metadata still lists the deleted version:\n%s", md)
+	}
+
+	del("com/example/lib/1.0/lib-1.0.jar")
+	for _, p := range []string{artifact, artifact + ".md5", artifact + ".sha1"} {
+		if read(p) != "" {
+			t.Errorf("%s should be gone", p)
+		}
+	}
+}
+
 // ---- proxy change notifications ---------------------------------------
 
 // newProxyableTestServer is like newTestServer but with -allow-proxies

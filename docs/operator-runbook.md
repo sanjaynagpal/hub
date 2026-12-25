@@ -114,8 +114,8 @@ rm -rf /var/lib/mavenrepo/repo/org/erlang/otp/26.2.5.11
 `-regen` takes a *version directory* and rebuilds the metadata for its
 parent artifact directory — point it at any version that still exists under
 that artifact so the artifact-level file gets rewritten. If you just removed
-the *only* version of an artifact, there's nothing left to regenerate from;
-also remove the now-empty `org/erlang/otp/maven-metadata.xml*` files by hand.
+the *only* version of an artifact, there's no directory to point it at: remove
+`org/erlang/otp/maven-metadata.xml*` by hand.
 
 To replace a version's contents in place, just re-run `publish-artifact.yml`
 with the same coordinate — the copy overwrites existing files, and `-regen`

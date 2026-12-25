@@ -186,8 +186,8 @@ mvn deploy
 ## Snapshot & metadata handling
 
 The server is **authoritative** for `maven-metadata.xml`. After each artifact
-upload it regenerates the affected metadata from the files actually present on
-disk, rather than trusting whatever the client uploads:
+upload or `DELETE` it regenerates the affected metadata from the files actually
+present on disk, rather than trusting whatever the client uploads:
 
 - **Snapshot versions** (`…/<version>-SNAPSHOT/maven-metadata.xml`): the
   `<snapshot>` timestamp / `<buildNumber>` and the `<snapshotVersions>` list are
@@ -197,8 +197,10 @@ disk, rather than trusting whatever the client uploads:
   are recognised.
 - **Artifact versions** (`…/<artifactId>/maven-metadata.xml`): the `<versions>`
   list plus `<latest>` and `<release>` are rebuilt from the version directories
-  present, using a Maven-ish version ordering (so `-SNAPSHOT` sorts before the
-  corresponding release).
+  present, in Maven's version order (`alpha` < `beta` < milestone < `rc` <
+  `-SNAPSHOT` < release < `sp`). `<release>` is the highest version that isn't a
+  `-SNAPSHOT`, so it can be a release candidate if no later final release exists.
+  Metadata with nothing left to list is removed.
 
 Matching `.md5` and `.sha1` checksums are written next to each metadata file so
 checksum-verifying clients stay happy, writes are serialized with a mutex so

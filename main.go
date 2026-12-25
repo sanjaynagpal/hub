@@ -19,6 +19,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -36,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -375,11 +377,22 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if err := os.Remove(full); err != nil {
+	info, err := os.Stat(full)
+	if err == nil {
+		err = os.Remove(full)
+	}
+	if err != nil {
 		writeError(w, r, http.StatusNotFound, "not found", err)
 		return
 	}
-	broadcastChanged(filepath.Dir(full))
+	// Removing an artifact can change the metadata. Removing a sidecar, a
+	// metadata file or an empty directory doesn't.
+	dir, base := filepath.Dir(full), filepath.Base(full)
+	if info.IsDir() || isMetadataName(base) || isChecksumOrSig(base) {
+		broadcastChanged(dir)
+	} else {
+		regenerateForVersionDir(dir)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -787,7 +800,9 @@ func regenSnapshot(verDir string) {
 		sortSnapshotVersions(svs)
 		md.Versioning.SnapshotVersions = &snapVersionsList{SnapshotVersion: svs}
 	default:
-		return // no artifacts to describe
+		// No artifacts left: don't leave metadata pointing at deleted files.
+		removeStaleMeta(verDir, func(v versioning) bool { return v.SnapshotVersions != nil })
+		return
 	}
 
 	writeMeta(verDir, md)
@@ -812,9 +827,11 @@ func regenArtifact(artifactDir string) {
 		}
 	}
 	if len(versions) == 0 {
+		removeStaleMeta(artifactDir, func(v versioning) bool { return v.Versions != nil })
 		return
 	}
-	sort.Slice(versions, func(i, j int) bool { return compareVersion(versions[i], versions[j]) < 0 })
+	// Equal versions (1.0 and 1.0.0) fall back to text order, for stable output.
+	slices.SortFunc(versions, func(a, b string) int { return cmp.Or(compareVersion(a, b), strings.Compare(a, b)) })
 
 	latest := versions[len(versions)-1]
 	release := ""
@@ -874,6 +891,26 @@ func writeMeta(dir string, md *metadata) {
 	writeChecksums(path, data)
 }
 
+// removeStaleMeta deletes dir's metadata and checksums, but only if it is of
+// the kind the caller maintains, so that some other sort of maven-metadata.xml
+// (a plugin group's, say) is left alone.
+func removeStaleMeta(dir string, ours func(versioning) bool) {
+	path := filepath.Join(dir, "maven-metadata.xml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var md metadata
+	if xml.Unmarshal(data, &md) != nil || !ours(md.Versioning) {
+		return
+	}
+	for _, p := range []string{path, path + ".md5", path + ".sha1"} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("removing stale metadata: %v", err)
+		}
+	}
+}
+
 func writeChecksums(path string, data []byte) {
 	m := md5.Sum(data)
 	s := sha1.Sum(data)
@@ -892,57 +929,122 @@ func sortSnapshotVersions(svs []snapshotVersion) {
 	})
 }
 
-// compareVersion is a best-effort Maven-ish version comparison. Numeric tokens
-// compare numerically; a trailing qualifier (e.g. -SNAPSHOT) sorts before the
-// corresponding release. Good enough for latest/release selection.
+// compareVersion orders versions the way Maven does:
+// alpha < beta < milestone < rc < SNAPSHOT < release < sp < other qualifiers,
+// with numbers compared numerically and ahead of any qualifier. So 1.0-rc1
+// sorts before 1.0, and 1.0 equals 1.0.0 and 1.0.Final.
 func compareVersion(a, b string) int {
 	ta, tb := tokenize(a), tokenize(b)
 	for i := 0; i < len(ta) || i < len(tb); i++ {
-		if i >= len(ta) {
-			if isQualifier(tb[i]) {
-				return 1 // a (shorter, release) is greater
-			}
-			return -1
+		var x, y string // "" stands for a missing token
+		if i < len(ta) {
+			x = ta[i]
 		}
-		if i >= len(tb) {
-			if isQualifier(ta[i]) {
-				return -1
-			}
-			return 1
+		if i < len(tb) {
+			y = tb[i]
 		}
-		na, ea := strconv.Atoi(ta[i])
-		nb, eb := strconv.Atoi(tb[i])
-		if ea == nil && eb == nil {
-			if na != nb {
-				if na < nb {
-					return -1
-				}
-				return 1
-			}
-			continue
-		}
-		if ta[i] != tb[i] {
-			if ta[i] < tb[i] {
-				return -1
-			}
-			return 1
+		if c := compareToken(x, y); c != 0 {
+			return c
 		}
 	}
 	return 0
 }
 
-func tokenize(v string) []string {
-	return strings.FieldsFunc(strings.ToLower(v), func(r rune) bool {
-		return r == '.' || r == '-' || r == '_'
-	})
+// Ranks of the non-numeric tokens, in Maven's order.
+const (
+	rankAlpha = iota + 1
+	rankBeta
+	rankMilestone
+	rankRC
+	rankSnapshot
+	rankRelease
+	rankSP
+	rankOther
+)
+
+func qualifierRank(tok string) int {
+	switch tok {
+	case "alpha":
+		return rankAlpha
+	case "beta":
+		return rankBeta
+	case "milestone":
+		return rankMilestone
+	case "rc", "cr":
+		return rankRC
+	case "snapshot":
+		return rankSnapshot
+	case "", "ga", "final", "release":
+		return rankRelease
+	case "sp":
+		return rankSP
+	}
+	return rankOther
 }
 
-func isQualifier(tok string) bool {
-	switch tok {
-	case "snapshot", "alpha", "beta", "rc", "cr", "milestone", "m", "pre":
-		return true
+func isNumber(tok string) bool { return tok != "" && tok[0] >= '0' && tok[0] <= '9' }
+
+func compareToken(x, y string) int {
+	// A missing token is zero next to a number, and a plain release next to a
+	// qualifier.
+	if x == "" && isNumber(y) {
+		x = "0"
 	}
-	return false
+	if y == "" && isNumber(x) {
+		y = "0"
+	}
+	switch {
+	case isNumber(x) && isNumber(y):
+		// By length then text, so long timestamps can't overflow.
+		x, y = strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")
+		return cmp.Or(cmp.Compare(len(x), len(y)), strings.Compare(x, y))
+	case isNumber(x):
+		return 1
+	case isNumber(y):
+		return -1
+	}
+	rx, ry := qualifierRank(x), qualifierRank(y)
+	if rx == rankOther && ry == rankOther {
+		return strings.Compare(x, y)
+	}
+	return cmp.Compare(rx, ry)
+}
+
+var versionToken = regexp.MustCompile(`[0-9]+|[^0-9._-]+`)
+
+// tokenize splits v at separators and between letters and digits, expands the
+// a1/b1/m1 shorthands, and drops zeros and release words that don't affect
+// ordering (at the end, or just before a qualifier).
+func tokenize(v string) []string {
+	raw := versionToken.FindAllString(strings.ToLower(v), -1)
+	var out []string
+	trim := func() {
+		for len(out) > 0 {
+			last := out[len(out)-1]
+			if strings.Trim(last, "0") != "" && (isNumber(last) || qualifierRank(last) != rankRelease) {
+				return
+			}
+			out = out[:len(out)-1]
+		}
+	}
+	for i, tok := range raw {
+		if i+1 < len(raw) && isNumber(raw[i+1]) {
+			switch tok {
+			case "a":
+				tok = "alpha"
+			case "b":
+				tok = "beta"
+			case "m":
+				tok = "milestone"
+			}
+		}
+		if !isNumber(tok) {
+			trim()
+		}
+		out = append(out, tok)
+	}
+	trim()
+	return out
 }
 
 // ---- maven-metadata.xml model ----------------------------------------------
