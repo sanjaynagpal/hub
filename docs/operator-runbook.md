@@ -231,6 +231,7 @@ ansible-playbook playbook.yml --ask-vault-pass
 Useful commands on the host:
 
 ```bash
+curl -ks https://localhost/-/hub/health   # status and certificate expiry
 journalctl -u mavenrepo -f          # tail mavenrepo logs
 systemctl status mavenrepo cert-renew.timer
 ls -la /var/lib/mavenrepo/repo/...  # inspect the repo tree directly

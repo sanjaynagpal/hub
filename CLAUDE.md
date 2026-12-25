@@ -118,6 +118,11 @@ certificate non-fatal at startup, for first issuance.
 `uploadIdleTimeout`. This relies on `statusWriter.Unwrap` — keep it on any
 `ResponseWriter` wrapper.
 
+`serve` also shuts down gracefully when its context ends (`run`): `onShutdown`
+closes the event streams, which would otherwise use up the whole timeout, and it
+takes `mu` last so a cut-off upload finishes removing its partial file.
+`health.go` serves `GET /-/hub/health` in both modes, before any auth check.
+
 ### Hub Proxy mode (`proxy.go`)
 
 `-upstream <url>` switches the binary into a **Hub Proxy**: a read-through

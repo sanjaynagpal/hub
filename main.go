@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -42,13 +43,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 var (
-	repoRoot      string
-	mu            sync.Mutex // serializes writes + metadata regeneration
-	maxUploadSize int64      // 0 = unlimited; set from -max-upload-size in main()
+	repoRoot          string
+	immutableReleases bool       // set from -immutable-releases in main()
+	mu                sync.Mutex // serializes writes + metadata regeneration
+	maxUploadSize     int64      // 0 = unlimited; set from -max-upload-size in main()
 
 	// eventsBroadcaster is non-nil only under -allow-proxies. Broadcasting
 	// through a nil receiver is a deliberate no-op (see (*eventBroadcaster).broadcast).
@@ -74,6 +77,9 @@ func main() {
 	joinTimeout := flag.Duration("join-timeout", 30*time.Second, "how long to wait for the initial connection to -upstream before giving up and exiting")
 	mirror := flag.Bool("mirror", false, "requires -upstream: eagerly pull and keep a complete copy of the upstream, not just what's requested (a Hub Mirror, vs. a lazily-caching Hub Proxy)")
 	mirrorConcurrency := flag.Int("mirror-concurrency", 8, "requires -mirror: how many files to fetch in parallel during a full sync pass")
+	immutable := flag.Bool("immutable-releases", false, "reject a PUT that would overwrite an existing file outside a -SNAPSHOT version directory (409)")
+	certWarn := flag.Duration("cert-expiry-warning", 7*24*time.Hour, "with TLS: log a daily warning once the certificate has this long or less left (0 = off)")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 30*time.Second, "on SIGINT/SIGTERM, how long to let requests in progress finish")
 	accessLog := flag.Bool("access-log", true, "log one line per request (remote addr, method, path, status, bytes, duration) -- turn off if something already sits in front of Hub and logs access (e.g. nginx)")
 	tlsCert := flag.String("tls-cert", "", "path to a PEM certificate chain; with -tls-key, serve HTTPS on -addr. Re-read when the file changes, so renewal needs no restart")
 	tlsKey := flag.String("tls-key", "", "path to the PEM private key for -tls-cert")
@@ -82,6 +88,7 @@ func main() {
 	hstsMaxAge := flag.Duration("hsts-max-age", 0, "with TLS: send Strict-Transport-Security with this max-age, e.g. 4320h (0 = no header)")
 	flag.Parse()
 	maxUploadSize = *maxUploadFlag
+	immutableReleases = *immutable
 
 	listen := serveConfig{
 		addr:        *addr,
@@ -90,6 +97,9 @@ func main() {
 		httpAddr:    *httpAddr,
 		acmeWebroot: *acmeWebroot,
 		hstsMaxAge:  *hstsMaxAge,
+
+		certWarn:        *certWarn,
+		shutdownTimeout: *shutdownTimeout,
 	}
 	if err := listen.validate(); err != nil {
 		log.Fatal(err)
@@ -112,6 +122,9 @@ func main() {
 	}
 	if *upstream != "" && *allowProxies {
 		log.Fatalf("-upstream cannot be combined with -allow-proxies (proxy chaining is not supported)")
+	}
+	if *upstream != "" && *immutable {
+		log.Fatalf("-upstream cannot be combined with -immutable-releases (proxy mode is always read-only)")
 	}
 	if *mirror && *upstream == "" {
 		log.Fatalf("-mirror requires -upstream")
@@ -159,7 +172,10 @@ func main() {
 		if *accessLog {
 			handler = accessLogMiddleware(handler)
 		}
-		log.Fatal(serve(listen, handler))
+		if err := serveUntilSignal(listen, handler); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	resolvedPass, err := resolvePassword(*pass, *passFile)
@@ -176,13 +192,34 @@ func main() {
 	if *accessLog {
 		handler = accessLogMiddleware(handler)
 	}
-	log.Fatal(serve(listen, handler))
+	if err := serveUntilSignal(listen, handler); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// serveUntilSignal serves until a listener fails, or until SIGINT/SIGTERM and
+// the shutdown that follows. A second signal kills the process at once.
+func serveUntilSignal(c serveConfig, handler http.Handler) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+	return serve(ctx, c, handler, func() {
+		log.Printf("shutting down (waiting up to %s for requests in progress)", c.shutdownTimeout)
+		if eventsBroadcaster != nil {
+			eventsBroadcaster.close()
+		}
+	})
 }
 
 // newHandler builds the HTTP handler. repoRoot must be set before calling.
 func newHandler(user, pass string, readAuth, readOnly, allowProxies bool) http.Handler {
 	fileServer := http.FileServer(http.Dir(repoRoot))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHealthCheck(r) {
+			_, err := os.Stat(repoRoot)
+			writeHealth(w, err == nil, health{Mode: "hub"})
+			return
+		}
 		if allowProxies && r.Method == http.MethodGet && r.URL.Path == "/-/hub/events" {
 			handleEvents(w, r, user, pass)
 			return
@@ -305,6 +342,13 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 		regenerateForDir(dir)
 		w.WriteHeader(http.StatusCreated)
 		return
+	}
+
+	if immutableReleases && !strings.HasSuffix(filepath.Base(dir), "-SNAPSHOT") {
+		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
+			http.Error(w, "release already exists and cannot be overwritten", http.StatusConflict)
+			return
+		}
 	}
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -442,6 +486,7 @@ type eventBroadcaster struct {
 	mu   sync.Mutex
 	next uint64
 	subs map[uint64]chan hubEvent
+	done bool // set by close; later subscribers get a closed channel
 }
 
 func newEventBroadcaster() *eventBroadcaster {
@@ -454,6 +499,10 @@ func (b *eventBroadcaster) subscribe() (uint64, chan hubEvent) {
 	id := b.next
 	b.next++
 	ch := make(chan hubEvent, eventBufferSize)
+	if b.done {
+		close(ch)
+		return id, ch
+	}
 	b.subs[id] = ch
 	return id, ch
 }
@@ -462,6 +511,18 @@ func (b *eventBroadcaster) unsubscribe(id uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if ch, ok := b.subs[id]; ok {
+		delete(b.subs, id)
+		close(ch)
+	}
+}
+
+// close ends every event stream, which would otherwise hold up a graceful
+// shutdown for its whole timeout.
+func (b *eventBroadcaster) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.done = true
+	for id, ch := range b.subs {
 		delete(b.subs, id)
 		close(ch)
 	}
