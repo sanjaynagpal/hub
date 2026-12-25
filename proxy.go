@@ -68,6 +68,8 @@ type proxyState struct {
 	inflight map[string]*inflightFetch // keyed by POSIX relative path
 
 	connected atomic.Bool
+	synced    atomic.Bool  // the latest resync pass succeeded
+	lastSync  atomic.Int64 // Unix seconds of the last successful pass
 
 	syncCh           chan struct{} // holds at most one pending resync request
 	eventIdleTimeout time.Duration // silence after which the event stream is dead
@@ -106,6 +108,10 @@ func newProxyState(root string, upstream *url.URL, user, pass string, syncInterv
 func newProxyHandler(p *proxyState, user, pass string, readAuth bool) http.Handler {
 	fileServer := http.FileServer(http.Dir(p.root))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHealthCheck(r) {
+			p.serveHealth(w)
+			return
+		}
 		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
 			http.Error(w, "hub proxy is read-only", http.StatusMethodNotAllowed)
 			return
@@ -624,7 +630,11 @@ func (p *proxyState) runSync(ctx context.Context) {
 			return
 		}
 		retry = nil
-		if err := p.reconcileWithManifest(ctx); err != nil && ctx.Err() == nil {
+		err := p.reconcileWithManifest(ctx)
+		p.synced.Store(err == nil)
+		if err == nil {
+			p.lastSync.Store(time.Now().Unix())
+		} else if ctx.Err() == nil {
 			log.Printf("resync with upstream failed, retrying in %s: %v", p.syncInterval, err)
 			retry = time.After(p.syncInterval)
 		}

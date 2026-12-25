@@ -48,6 +48,9 @@ GOOS=linux  GOARCH=arm64 go build -o mavenrepo-linux-arm64 .
 | `-http-addr` | *(empty)* | With TLS: plain-HTTP listener that redirects to HTTPS |
 | `-acme-webroot` | *(empty)* | With `-http-addr`: serve ACME HTTP-01 challenges from `<dir>/.well-known/acme-challenge/` |
 | `-hsts-max-age` | `0` (off) | With TLS: send `Strict-Transport-Security` with this max-age |
+| `-immutable-releases` | `false` | Reject a `PUT` that would overwrite a file outside a `-SNAPSHOT` version (409) |
+| `-cert-expiry-warning` | `168h` | With TLS: log a daily warning once the certificate has this long left (`0` = off) |
+| `-shutdown-timeout` | `30s` | On SIGINT/SIGTERM, how long requests in progress get to finish |
 | `-access-log` | `true` | Log one line per request (remote addr, method, path, status, bytes, duration) — turn off if something already sits in front of Hub and logs access (e.g. nginx) |
 
 ## HTTPS
@@ -66,6 +69,14 @@ Hub can terminate TLS itself, with no reverse proxy:
 - These flags work in proxy and mirror mode too. Without `-tls-cert`, Hub serves plain HTTP, for use behind a reverse proxy (see [`deploy/nginx/`](deploy/nginx/)).
 
 A `PUT` that delivers no data for 60 seconds is aborted with 408, with or without TLS.
+
+## Operations
+
+**Health check.** `GET /-/hub/health` needs no authentication and returns JSON such as `{"status":"ok","mode":"hub"}`, with 503 if the repository root can't be read. With TLS it includes `certExpires`. A proxy or mirror adds `upstreamConnected`, `synced` (the last full comparison with the upstream succeeded) and `lastSync`. Those three don't change the status code, because Hub keeps serving its cache without the upstream, so monitor the fields themselves.
+
+**Shutdown.** On SIGINT or SIGTERM, Hub stops accepting connections and gives requests in progress `-shutdown-timeout` to finish. An upload still running then is cut off and its partial file removed. `docker stop` waits only 10 seconds by default; use `docker stop -t 40`.
+
+**Release protection.** With `-immutable-releases`, a file that already exists outside a `-SNAPSHOT` version directory can't be uploaded again. Re-deploying a release, including retrying a partly successful deploy, gets 409; `DELETE` the files first if that's intended. It doesn't restrict `DELETE`. A crash in the middle of an upload can leave a partial file that then has to be deleted.
 
 ## Proxy mode
 

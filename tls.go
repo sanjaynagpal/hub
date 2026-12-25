@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +33,9 @@ type serveConfig struct {
 	httpAddr    string        // optional plain-HTTP listener (redirect + ACME)
 	acmeWebroot string        // holds .well-known/acme-challenge/<token>
 	hstsMaxAge  time.Duration // 0 = no Strict-Transport-Security header
+
+	certWarn        time.Duration // warn when the certificate has this long left; 0 = never
+	shutdownTimeout time.Duration // grace period for requests in progress
 }
 
 func (c serveConfig) validate() error {
@@ -63,13 +68,16 @@ func newServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-// serve runs the configured listeners and blocks until one of them fails.
-func serve(c serveConfig, handler http.Handler) error {
+// serve runs the configured listeners and blocks until one of them fails, or
+// until ctx is done and the servers have shut down (returning nil).
+// onShutdown runs first, to end long-lived requests.
+func serve(ctx context.Context, c serveConfig, handler http.Handler, onShutdown func()) error {
 	if c.certFile == "" {
-		return newServer(c.addr, handler).ListenAndServe()
+		srv := newServer(c.addr, handler)
+		return run(ctx, c.shutdownTimeout, onShutdown, []*http.Server{srv}, srv.ListenAndServe)
 	}
 
-	certs := &certReloader{certFile: c.certFile, keyFile: c.keyFile, interval: certCheckInterval}
+	certs := &certReloader{certFile: c.certFile, keyFile: c.keyFile, interval: certCheckInterval, warn: c.certWarn}
 	if err := certs.load(); err != nil {
 		// On a new host, the certificate can't be issued until the challenge
 		// listener below is up, so under -acme-webroot a missing file isn't
@@ -86,13 +94,48 @@ func serve(c serveConfig, handler http.Handler) error {
 	srv := newServer(c.addr, handler)
 	srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certs.getCertificate}
 
-	errc := make(chan error, 2)
+	servers := []*http.Server{srv}
+	listeners := []func() error{func() error { return srv.ListenAndServeTLS("", "") }}
 	if c.httpAddr != "" {
 		plain := newServer(c.httpAddr, newPlainHandler(c.addr, c.acmeWebroot))
-		go func() { errc <- plain.ListenAndServe() }()
+		servers = append(servers, plain)
+		listeners = append(listeners, plain.ListenAndServe)
 	}
-	go func() { errc <- srv.ListenAndServeTLS("", "") }()
-	return <-errc
+	go certs.watch(ctx)
+	return run(ctx, c.shutdownTimeout, onShutdown, servers, listeners...)
+}
+
+// run starts listeners and waits for a failure or for ctx. On ctx it stops
+// accepting connections and gives requests in progress up to timeout.
+func run(ctx context.Context, timeout time.Duration, onShutdown func(), servers []*http.Server, listeners ...func() error) error {
+	errc := make(chan error, len(listeners))
+	for _, listen := range listeners {
+		go func() { errc <- listen() }()
+	}
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+
+	onShutdown()
+	deadline, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, srv := range servers {
+		wg.Go(func() {
+			if err := srv.Shutdown(deadline); err != nil {
+				log.Printf("shutdown: cutting off unfinished requests: %v", err)
+				srv.Close()
+			}
+		})
+	}
+	wg.Wait()
+	// An upload that was cut off still holds mu while it removes its partial
+	// file; don't exit before it has.
+	mu.Lock()
+	defer mu.Unlock()
+	return nil
 }
 
 // certReloader serves the certificate on disk, picking up a renewed one
@@ -102,6 +145,7 @@ func serve(c serveConfig, handler http.Handler) error {
 type certReloader struct {
 	certFile, keyFile string
 	interval          time.Duration
+	warn              time.Duration // see serveConfig.certWarn
 
 	mu      sync.Mutex
 	cert    *tls.Certificate
@@ -132,7 +176,55 @@ func (cr *certReloader) load() error {
 		log.Printf("reloaded TLS certificate from %s", cr.certFile)
 	}
 	cr.cert, cr.stamp = &cert, stamp
+	certNotAfter.Store(cert.Leaf.NotAfter.Unix())
+	cr.warnIfExpiring()
 	return nil
+}
+
+// certNotAfter is the served certificate's expiry (Unix seconds, 0 without
+// TLS), for the health endpoint.
+var certNotAfter atomic.Int64
+
+// warnIfExpiring logs if the certificate is near or past expiry. Callers hold
+// mu, or are still in startup.
+func (cr *certReloader) warnIfExpiring() {
+	if cr.cert == nil {
+		return
+	}
+	if msg := expiryWarning(cr.cert.Leaf.NotAfter, time.Now(), cr.warn); msg != "" {
+		log.Printf("WARNING: TLS certificate %s %s", cr.certFile, msg)
+	}
+}
+
+func expiryWarning(notAfter, now time.Time, within time.Duration) string {
+	left := notAfter.Sub(now)
+	switch {
+	case within <= 0 || left > within:
+		return ""
+	case left <= 0:
+		return "EXPIRED " + notAfter.Format(time.RFC3339)
+	}
+	return fmt.Sprintf("expires %s (in %s)", notAfter.Format(time.RFC3339), left.Round(time.Hour))
+}
+
+// watch repeats the expiry warning daily, picking up a renewal first so an
+// idle server doesn't warn about a certificate already replaced.
+func (cr *certReloader) watch(ctx context.Context) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			cr.mu.Lock()
+			if err := cr.load(); err != nil {
+				log.Printf("reloading TLS certificate: %v", err)
+			}
+			cr.warnIfExpiring()
+			cr.mu.Unlock()
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (cr *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
