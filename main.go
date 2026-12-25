@@ -201,6 +201,9 @@ func newHandler(user, pass string, readAuth, readOnly, allowProxies bool) http.H
 		}
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
+			if allowProxies {
+				setMtimeHeader(w, r.URL.Path)
+			}
 			fileServer.ServeHTTP(w, r)
 		case http.MethodPut:
 			handlePut(w, r)
@@ -530,9 +533,26 @@ func handleEvents(w http.ResponseWriter, r *http.Request, user, pass string) {
 	}
 }
 
+// mtimeHeader carries a served file's modification time (Unix microseconds)
+// to Hub Proxies, which stamp their copy with it. Comparing size and mtime
+// with the manifest then shows whether that copy is current.
+const mtimeHeader = "X-Hub-Mtime"
+
+func setMtimeHeader(w http.ResponseWriter, urlPath string) {
+	full, ok := safePath(repoRoot, urlPath)
+	if !ok {
+		return
+	}
+	if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
+		w.Header().Set(mtimeHeader, strconv.FormatInt(info.ModTime().UnixMicro(), 10))
+	}
+}
+
 // manifestEntry is one line of GET /-/hub/manifest's NDJSON response.
 type manifestEntry struct {
-	Path string `json:"path"` // POSIX-relative to repoRoot
+	Path    string `json:"path"` // POSIX-relative to repoRoot
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mtime"` // Unix microseconds; 0 from an older hub
 }
 
 // handleManifest serves GET /-/hub/manifest: an NDJSON listing of every
@@ -550,17 +570,37 @@ func handleManifest(w http.ResponseWriter, r *http.Request, user, pass string) {
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(w)
-	filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return ignoreNotExist(err)
+		}
+		if d.IsDir() {
 			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return ignoreNotExist(err)
 		}
 		rel, err := filepath.Rel(repoRoot, path)
 		if err != nil {
-			return nil
+			return err
 		}
-		enc.Encode(manifestEntry{Path: filepath.ToSlash(rel)})
-		return nil
+		return enc.Encode(manifestEntry{Path: filepath.ToSlash(rel), Size: info.Size(), ModTime: info.ModTime().UnixMicro()})
 	})
+	if err != nil {
+		// A mirror deletes whatever the manifest omits, so a partial listing
+		// must not look complete: abort the connection instead.
+		log.Printf("manifest: %v", err)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// ignoreNotExist drops the error for a file removed while being walked.
+func ignoreNotExist(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // ---- metadata regeneration -------------------------------------------------

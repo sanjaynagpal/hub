@@ -5,10 +5,12 @@
 // replying. It never accepts writes -- PUT/DELETE always 405; mvn deploy
 // always targets the upstream Hub directly.
 //
-// Staleness is bounded two ways: the proxy holds a long-lived connection to
+// Staleness is bounded three ways: the proxy holds a long-lived connection to
 // the upstream's GET /-/hub/events and invalidates cached entries the
-// instant a change is pushed, and falls back to periodically re-checking
-// cached maven-metadata.xml files while that connection is down. The proxy
+// instant a change is pushed; it falls back to periodically re-checking
+// cached maven-metadata.xml files while that connection is down; and at
+// startup and after every reconnect it compares the whole cache with
+// GET /-/hub/manifest, to catch notices it missed. The proxy
 // must complete its initial join to the upstream before it starts serving
 // its own traffic; once running, a later disconnect degrades to serving
 // (possibly stale) cached content rather than failing requests.
@@ -19,11 +21,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +62,9 @@ type proxyState struct {
 	inflight map[string]*inflightFetch // keyed by POSIX relative path
 
 	connected atomic.Bool
+
+	syncCh           chan struct{} // holds at most one pending resync request
+	eventIdleTimeout time.Duration // silence after which the event stream is dead
 }
 
 type inflightFetch struct {
@@ -79,6 +88,8 @@ func newProxyState(root string, upstream *url.URL, user, pass string, syncInterv
 		mirror:            mirror,
 		mirrorConcurrency: mirrorConcurrency,
 		inflight:          make(map[string]*inflightFetch),
+		syncCh:            make(chan struct{}, 1),
+		eventIdleTimeout:  3 * keepAliveInterval, // three missed pings
 	}
 }
 
@@ -151,7 +162,7 @@ func (p *proxyState) serveOrFetch(w http.ResponseWriter, r *http.Request, fileSe
 func (p *proxyState) proxyThrough(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), upstreamFetchTimeout)
 	defer cancel()
-	body, status, err := p.doUpstreamGet(ctx, strings.TrimPrefix(r.URL.Path, "/"))
+	body, status, _, err := p.doUpstreamGet(ctx, strings.TrimPrefix(r.URL.Path, "/"))
 	if err != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
@@ -204,7 +215,7 @@ func (p *proxyState) fetchAndCache(ctx context.Context, relPath string) fetchRes
 // partial body as if it were the whole file, permanently corrupting the
 // cache entry.
 func (p *proxyState) doFetchAndStore(ctx context.Context, relPath string) fetchResult {
-	body, status, err := p.doUpstreamGet(ctx, relPath)
+	body, status, mtime, err := p.doUpstreamGet(ctx, relPath)
 	if err != nil {
 		return fetchResult{err: err}
 	}
@@ -239,6 +250,11 @@ func (p *proxyState) doFetchAndStore(ctx context.Context, relPath string) fetchR
 		os.Remove(tmpName)
 		return fetchResult{err: err}
 	}
+	if mtime != 0 {
+		// Best effort: if this fails, the next resync just fetches again.
+		t := time.UnixMicro(mtime)
+		_ = os.Chtimes(tmpName, t, t)
+	}
 	if err := renameRetry(tmpName, full); err != nil {
 		os.Remove(tmpName)
 		return fetchResult{err: err}
@@ -262,21 +278,23 @@ func renameRetry(oldpath, newpath string) error {
 
 // doUpstreamGet issues one GET against upstream for relPath, authenticated
 // with the proxy's upstream credentials.
-func (p *proxyState) doUpstreamGet(ctx context.Context, relPath string) (io.ReadCloser, int, error) {
+// mtime is the upstream file's mtimeHeader, or 0 if it sent none.
+func (p *proxyState) doUpstreamGet(ctx context.Context, relPath string) (body io.ReadCloser, status int, mtime int64, err error) {
 	u := *p.upstream
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/" + relPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if p.upstreamUser != "" {
 		req.SetBasicAuth(p.upstreamUser, p.upstreamPass)
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	return resp.Body, resp.StatusCode, nil
+	mtime, _ = strconv.ParseInt(resp.Header.Get(mtimeHeader), 10, 64)
+	return resp.Body, resp.StatusCode, mtime, nil
 }
 
 // join performs the mandatory initial connection to the upstream's event
@@ -340,7 +358,7 @@ func (p *proxyState) connectEventStream(ctx context.Context) (*http.Response, er
 func (p *proxyState) runEventLoop(ctx context.Context, initial *http.Response, cancel context.CancelFunc) {
 	resp := initial
 	for {
-		p.consumeEventStream(ctx, resp)
+		p.consumeEventStream(ctx, resp, cancel)
 		cancel()
 		p.connected.Store(false)
 
@@ -351,10 +369,13 @@ func (p *proxyState) runEventLoop(ctx context.Context, initial *http.Response, c
 			}
 			var connCtx context.Context
 			connCtx, cancel = context.WithCancel(ctx)
+			hung := time.AfterFunc(p.eventIdleTimeout, cancel)
 			r, err := p.connectEventStream(connCtx)
+			hung.Stop()
 			if err == nil {
 				resp = r
 				p.connected.Store(true)
+				p.requestSync() // notices sent while disconnected are lost
 				break
 			}
 			cancel()
@@ -372,9 +393,10 @@ func (p *proxyState) runEventLoop(ctx context.Context, initial *http.Response, c
 }
 
 // consumeEventStream reads NDJSON lines off resp.Body until it ends,
-// invalidating cache entries as "changed" events arrive. Returns when the
-// stream closes or ctx is done.
-func (p *proxyState) consumeEventStream(ctx context.Context, resp *http.Response) {
+// acting on "changed" events as they arrive. Returns when the stream closes,
+// ctx is done, or nothing (not even a ping) arrives for eventIdleTimeout, in
+// which case it calls cancel to abort the connection.
+func (p *proxyState) consumeEventStream(ctx context.Context, resp *http.Response, cancel context.CancelFunc) {
 	defer resp.Body.Close()
 
 	done := make(chan struct{})
@@ -387,13 +409,24 @@ func (p *proxyState) consumeEventStream(ctx context.Context, resp *http.Response
 		}
 	}()
 
+	idle := time.AfterFunc(p.eventIdleTimeout, cancel)
+	defer idle.Stop()
+
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
+		idle.Reset(p.eventIdleTimeout)
 		var ev hubEvent
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
 			continue
 		}
-		if ev.Type == "changed" {
+		if ev.Type != "changed" {
+			continue
+		}
+		// A mirror keeps its old copy until the new one is in place. A proxy
+		// drops its copy and fetches again when next asked.
+		if p.mirror {
+			p.requestSync()
+		} else {
 			p.invalidate(ev.Dir)
 		}
 	}
@@ -477,7 +510,7 @@ func (p *proxyState) pollOnce(ctx context.Context) {
 			return nil
 		}
 		fetchCtx, cancel := context.WithTimeout(ctx, upstreamFetchTimeout)
-		body, status, err := p.doUpstreamGet(fetchCtx, relPath)
+		body, status, _, err := p.doUpstreamGet(fetchCtx, relPath)
 		cancel()
 		if err != nil {
 			return nil
@@ -511,22 +544,52 @@ func bytesEqual(a, b []byte) bool {
 
 // startBackgroundSync launches the ongoing sync machinery. Called once,
 // after a successful join, alongside the event loop already started by
-// join. A Hub Mirror additionally does an eager full sync right away
-// rather than waiting for the first poll-fallback tick (which only fires
-// once disconnected), and reconciles against the upstream's full manifest
-// instead of only re-validating already-cached metadata.
+// join. Both modes resync right away: a mirror has everything to pull, and a
+// proxy may hold a cache from an earlier run.
 func (p *proxyState) startBackgroundSync(ctx context.Context) {
+	go p.runSync(ctx)
+	p.requestSync()
 	if p.mirror {
-		go p.runFullSync(ctx)
 		go p.runMirrorPollFallback(ctx)
-		return
+	} else {
+		go p.runPollFallback(ctx)
 	}
-	go p.runPollFallback(ctx)
+}
+
+// requestSync asks runSync for a pass. Requests made while one is already
+// pending collapse into it, and it never blocks the event stream.
+func (p *proxyState) requestSync() {
+	select {
+	case p.syncCh <- struct{}{}:
+	default:
+	}
+}
+
+// runSync is the only caller of reconcileWithManifest, so passes never
+// overlap. A failed pass is retried after syncInterval.
+func (p *proxyState) runSync(ctx context.Context) {
+	var retry <-chan time.Time
+	for {
+		select {
+		case <-p.syncCh:
+		case <-retry:
+		case <-ctx.Done():
+			return
+		}
+		retry = nil
+		if err := p.reconcileWithManifest(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("resync with upstream failed, retrying in %s: %v", p.syncInterval, err)
+			retry = time.After(p.syncInterval)
+		}
+	}
 }
 
 // fetchManifest retrieves the upstream's full file listing (manifestEntry
 // is defined in main.go, shared with the hub-side handler that produces it).
-func (p *proxyState) fetchManifest(ctx context.Context) ([]string, error) {
+// Any incomplete response is an error, never a shorter listing.
+func (p *proxyState) fetchManifest(ctx context.Context) ([]manifestEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, upstreamFetchTimeout)
+	defer cancel()
 	u := *p.upstream
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/-/hub/manifest"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -545,30 +608,27 @@ func (p *proxyState) fetchManifest(ctx context.Context) ([]string, error) {
 		return nil, errors.New("upstream manifest: " + resp.Status)
 	}
 
-	var paths []string
+	var entries []manifestEntry
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		var e manifestEntry
 		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
-			continue
+			return nil, fmt.Errorf("upstream manifest: %w", err)
 		}
 		if e.Path != "" {
-			paths = append(paths, e.Path)
+			entries = append(entries, e)
 		}
 	}
-	return paths, nil
-}
-
-// runFullSync performs one reconciliation pass immediately after join, so
-// a Hub Mirror starts pulling everything right away.
-func (p *proxyState) runFullSync(ctx context.Context) {
-	p.reconcileWithManifest(ctx)
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("upstream manifest: %w", err)
+	}
+	return entries, nil
 }
 
 // runMirrorPollFallback is runPollFallback's Hub Mirror counterpart: same
-// ticker/connected-flag gating, but reconciles against the full upstream
-// manifest (catching newly-added AND upstream-deleted content) instead of
-// only re-validating already-cached maven-metadata.xml files.
+// ticker/connected-flag gating, but asks for a full resync (catching
+// newly-added, changed and deleted content) instead of only re-validating
+// cached maven-metadata.xml files.
 func (p *proxyState) runMirrorPollFallback(ctx context.Context) {
 	ticker := time.NewTicker(p.syncInterval)
 	defer ticker.Stop()
@@ -576,7 +636,7 @@ func (p *proxyState) runMirrorPollFallback(ctx context.Context) {
 		select {
 		case <-ticker.C:
 			if !p.connected.Load() {
-				p.reconcileWithManifest(ctx)
+				p.requestSync()
 			}
 		case <-ctx.Done():
 			return
@@ -584,58 +644,85 @@ func (p *proxyState) runMirrorPollFallback(ctx context.Context) {
 	}
 }
 
-// reconcileWithManifest brings root in line with what the upstream
-// manifest says it actually has: fetches anything missing locally (bounded
-// parallelism via mirrorConcurrency), and removes anything local that's no
-// longer in the manifest (an upstream deletion that happened while
-// disconnected -- the event stream already handles deletions in real
-// time; this is the catch-up path for an extended outage). Already-present
-// files are trusted and skipped, so repeated passes only transfer the
-// delta: a changed-but-still-present file is handled by event-driven
-// invalidation deleting the stale copy, which then falls into this same
-// "missing locally" branch on the next pass.
-func (p *proxyState) reconcileWithManifest(ctx context.Context) {
+// reconcileWithManifest brings root in line with the upstream manifest. Local
+// files the upstream no longer has are removed. A file whose size or mtime
+// differs is stale: a mirror replaces it, a proxy drops it. A mirror also
+// fetches whatever is missing (bounded by mirrorConcurrency).
+func (p *proxyState) reconcileWithManifest(ctx context.Context) error {
+	// List local files before asking for the manifest, so a file cached in
+	// between isn't mistaken for one the upstream deleted.
+	local := map[string]fs.FileInfo{}
+	err := filepath.WalkDir(p.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".hub-fetch-") {
+			return ignoreNotExist(err)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return ignoreNotExist(err)
+		}
+		rel, err := filepath.Rel(p.root, path)
+		if err != nil {
+			return err
+		}
+		local[filepath.ToSlash(rel)] = info
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
 	manifest, err := p.fetchManifest(ctx)
 	if err != nil {
-		return // transient upstream hiccup; try again next pass
-	}
-	want := make(map[string]struct{}, len(manifest))
-	for _, rel := range manifest {
-		want[rel] = struct{}{}
+		return err
 	}
 
 	sem := make(chan struct{}, p.mirrorConcurrency)
 	var wg sync.WaitGroup
-	for _, rel := range manifest {
-		full, ok := safePath(p.root, "/"+rel)
+	var failed atomic.Int64
+	for _, e := range manifest {
+		full, ok := safePath(p.root, "/"+e.Path)
 		if !ok {
 			continue
 		}
-		if _, err := os.Stat(full); err == nil {
-			continue // already have it
+		info, have := local[e.Path]
+		delete(local, e.Path) // what remains afterwards is gone upstream
+		if have && (e.ModTime == 0 || (info.Size() == e.Size && info.ModTime().UnixMicro() == e.ModTime)) {
+			continue
+		}
+		if !p.mirror {
+			if have {
+				removeRetry(full)
+			}
+			continue
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(rel string) {
+		go func(e manifestEntry, full string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			p.fetchAndCache(ctx, rel)
-		}(rel)
+			res := p.fetchAndCache(ctx, e.Path)
+			if res.err != nil {
+				failed.Add(1)
+				return
+			}
+			// The fetch may have joined one that started before the change,
+			// so check what landed; a mismatch gets another pass.
+			if res.status == http.StatusOK && e.ModTime != 0 {
+				if info, err := os.Stat(full); err != nil || info.ModTime().UnixMicro() != e.ModTime {
+					failed.Add(1)
+				}
+			}
+		}(e, full)
 	}
 	wg.Wait()
 
-	filepath.WalkDir(p.root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".hub-fetch-") {
-			return nil
+	for rel := range local {
+		if full, ok := safePath(p.root, "/"+rel); ok {
+			removeRetry(full)
 		}
-		rel, err := filepath.Rel(p.root, path)
-		if err != nil {
-			return nil
-		}
-		relPath := filepath.ToSlash(rel)
-		if _, ok := want[relPath]; !ok {
-			removeRetry(path)
-		}
-		return nil
-	})
+	}
+	if n := failed.Load(); n > 0 {
+		return fmt.Errorf("%d files are still not current", n)
+	}
+	return nil
 }
