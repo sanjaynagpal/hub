@@ -44,7 +44,28 @@ GOOS=linux  GOARCH=arm64 go build -o mavenrepo-linux-arm64 .
 | `-regen`     | *(empty)* | Regenerate `maven-metadata.xml` for the given version directory (relative to `-root`) and exit, without starting the server — for artifacts placed directly on disk |
 | `-max-upload-size` | `524288000` (500 MiB) | Maximum PUT request body size in bytes, enforced by the server itself regardless of any reverse-proxy limit (`0` = unlimited) |
 | `-allow-proxies` | `false` | Expose `GET /-/hub/events`, a change-notification stream for Hub Proxy instances (see below) |
+| `-tls-cert` / `-tls-key` | *(empty)* | PEM certificate chain and private key; serve HTTPS on `-addr` (see [HTTPS](#https)) |
+| `-http-addr` | *(empty)* | With TLS: plain-HTTP listener that redirects to HTTPS |
+| `-acme-webroot` | *(empty)* | With `-http-addr`: serve ACME HTTP-01 challenges from `<dir>/.well-known/acme-challenge/` |
+| `-hsts-max-age` | `0` (off) | With TLS: send `Strict-Transport-Security` with this max-age |
 | `-access-log` | `true` | Log one line per request (remote addr, method, path, status, bytes, duration) — turn off if something already sits in front of Hub and logs access (e.g. nginx) |
+
+## HTTPS
+
+Hub can terminate TLS itself, with no reverse proxy:
+
+```bash
+./mavenrepo -addr :443 -tls-cert fullchain.pem -tls-key privkey.pem \
+  -http-addr :80 -acme-webroot /var/lib/mavenrepo/acme-challenge -hsts-max-age 4320h
+```
+
+- HTTP/2 and TLS 1.2+ are used. The certificate files are re-read when they change, so a renewal needs no restart.
+- `-acme-webroot` also lets Hub start before the certificate exists, so [`cmd/acmeclient`](cmd/acmeclient/) can obtain the first one. Run it as the same user as Hub, with `-webroot` set to the same directory, `-cert-dir` to the certificate's directory, `-account-key` to a path that user can write (the default is under `/etc/nginx/`), and `-reload-cmd ""`.
+- Certificates from any other source work too: write a PEM chain (leaf first) and an unencrypted key, and replace each file by renaming a new one into place. Hub doesn't check expiry, so monitor that separately.
+- The user Hub runs as must be able to read the key. Ports below 1024 need `CAP_NET_BIND_SERVICE` on Linux.
+- These flags work in proxy and mirror mode too. Without `-tls-cert`, Hub serves plain HTTP, for use behind a reverse proxy (see [`deploy/nginx/`](deploy/nginx/)).
+
+A `PUT` that delivers no data for 60 seconds is aborted with 408, with or without TLS.
 
 ## Proxy mode
 
@@ -103,7 +124,18 @@ The container listens on `:8080` and stores artifacts in the `/repo` volume. The
 `ENTRYPOINT` is the server, so any flags you append to `docker run ... hub` are
 passed straight to it.
 
+To serve HTTPS from the container, mount the certificate directory (the key must
+be readable by uid 65532):
+
+```bash
+docker run -d --name hub -p 443:8443 -v hub-repo:/repo -v /srv/hub-certs:/certs:ro hub \
+  -addr :8443 -tls-cert /certs/fullchain.pem -tls-key /certs/privkey.pem \
+  -user deployer -pass s3cret
+```
+
 ## Use from Maven
+
+The examples use plain HTTP on port 8080; with TLS, use `https://YOUR_HOST/`.
 
 **Consume** — in a project `pom.xml` or `~/.m2/settings.xml`:
 
@@ -182,9 +214,7 @@ GET/HEAD are unaffected. This sidesteps `mvn deploy` credential management
 (distribution, rotation, revocation across every developer and CI job)
 entirely, which is real overhead not worth paying when writes are infrequent
 and operator-driven anyway. The Ansible deployment in
-[`deploy/ansible/`](deploy/ansible/) enforces this at nginx too (a
-`limit_except GET HEAD { deny all; }` block), so a write never even reaches
-the backend regardless of app-level config drift.
+[`deploy/ansible/`](deploy/ansible/) runs this way.
 
 Since a read-only server has no HTTP write path, artifacts have to land on
 disk some other way (e.g. an Ansible playbook copying files directly — see
@@ -213,16 +243,17 @@ could plant one.
 
 **Implemented**:
 - Constant-time credential comparison (`crypto/subtle`) — no timing side channel on `-user`/`-pass`.
-- `-read-only` (see above) plus the nginx-level `limit_except` mirror in `deploy/ansible/`.
+- `-read-only` (see above).
+- Stalled uploads are aborted after 60 seconds without data.
 - `-pass-file` keeps the write password off argv/`ps`/unit files.
 - `-max-upload-size` (default 500 MiB) caps `PUT` body size at the app layer via `http.MaxBytesReader`, independent of any reverse-proxy limit; a request over the cap gets 413 and no partial file is left on disk.
 - Explicit `ReadHeaderTimeout`/`IdleTimeout` on the HTTP server, guarding against slowloris-style connections that hold sockets open by trickling headers in slowly. `ReadTimeout`/`WriteTimeout` are deliberately left unset so they don't cap large legitimate artifact transfers.
 - Error responses to clients are generic; the real error (which can include server-side file paths) is logged server-side only, not returned in the response body.
-- `server_tokens off;` in the shipped nginx configs, so the exact nginx version isn't handed to anyone probing the server.
+- `server_tokens off;` in the shipped nginx config (Hub itself sends no `Server` header), so the exact nginx version isn't handed to anyone probing the server.
 - `-access-log` (default on) logs one line per request (remote addr, method, path, status, bytes, duration) — a full audit trail of who read/wrote what even when Hub is reached directly, with nothing in front of it. Turn it off if you'd rather rely solely on a reverse proxy's own access log and avoid logging the same request twice.
 
 **Not implemented, worth knowing about**:
-- No rate limiting on Basic Auth attempts at the app layer — add `limit_req` at nginx if `-read-only` is off and brute-forcing `-pass` is a real concern for your deployment.
+- No rate limiting on Basic Auth attempts at the app layer — put a rate-limiting reverse proxy in front (e.g. nginx `limit_req`) if `-read-only` is off and brute-forcing `-pass` is a real concern for your deployment.
 - Directory listing is on by default (`http.FileServer`'s built-in behavior) — expected for a browsable repo, but confirm that's actually wanted for your deployment; there's no flag to disable it.
 - No `X-Content-Type-Options: nosniff` — mostly relevant if the general-purpose write mode (`-read-only` off) is used by less-trusted principals, since a served `.html` upload could execute inline script for anyone linked directly to it.
 
@@ -234,9 +265,10 @@ directory on each write (perfectly fine for small/medium repos, but not tuned fo
 very large ones). For those capabilities use a full repository manager — see
 [`docs/maven-repo-runbook.md`](docs/maven-repo-runbook.md), which also covers the
 embedded/standalone **Jetty** alternatives and when to reach for **Sonatype Nexus
-Repository**. Put TLS in front before exposing it — Basic auth over plaintext is
-not enough. [`deploy/nginx/`](deploy/nginx/) has a ready-made nginx reverse-proxy
-+ TLS config, renewed from the internal CA over ACME (RFC 8555) via
+Repository**. Use TLS before exposing it — Basic auth over plaintext is not
+enough. Either let Hub terminate it (see [HTTPS](#https)) or use the nginx
+reverse-proxy config in [`deploy/nginx/`](deploy/nginx/). Both can take
+certificates from an internal CA over ACME (RFC 8555) via
 [`cmd/acmeclient`](cmd/acmeclient/) — a minimal stdlib-only client, in keeping
 with the rest of this repo, rather than a Python/certbot dependency. It checks
 the installed certificate's actual expiry (works with CAs issuing anything

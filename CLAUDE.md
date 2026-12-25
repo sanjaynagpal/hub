@@ -9,14 +9,15 @@ written in Go, standard library only — no third-party dependencies. The
 standalone/hub-mode server lives in `main.go` plus `main_test.go`; Hub Proxy
 mode (a read-through cache in front of another Hub — see "Hub Proxy mode"
 below) is a second, self-contained concern kept in a sibling file,
-`proxy.go` plus `proxy_test.go`, same package `main`, same binary. Read
+`proxy.go` plus `proxy_test.go`, same package `main`, same binary. TLS
+termination is a third, in `tls.go` plus `tls_test.go`. Read
 these directly rather than hunting through an `internal/`/`pkg/` layout,
 since there isn't one.
 
 The one other Go package in this repo is `cmd/acmeclient/` — a small,
 independent, stdlib-only ACME (RFC 8555) client that provisions the TLS
-certificate for the nginx front described below (`main.go` itself has no TLS
-of its own; it's meant to sit behind a reverse proxy). It doesn't import or
+certificate that either Hub itself (`-tls-cert`) or an nginx front serves.
+It doesn't import or
 get imported by the server; treat it as its own single-file tool with its
 own `main_test.go`. It's expiry-aware by default, not a blind
 reissue-every-run tool: `run()` reads the installed certificate's actual
@@ -102,6 +103,19 @@ process (chiefly for tests that run both in one binary). `newHandler` takes
 a 5th `allowProxies bool` param; when true it serves `GET /-/hub/events` (a
 long-lived NDJSON stream of change notifications, see below) ahead of the
 normal file-serving path.
+
+### TLS (`tls.go`)
+
+Both modes start through `serve(serveConfig, handler)`. With no `-tls-cert` it
+is a plain HTTP server (for use behind a reverse proxy). With it: HTTPS on
+`-addr`, certificate hot reload (`certReloader`, keeps the old certificate if a
+reload fails), and an optional `-http-addr` listener (`newPlainHandler`) for
+ACME challenges and the HTTPS redirect. `-acme-webroot` makes a missing
+certificate non-fatal at startup, for first issuance.
+
+`handlePut` holds `mu` while reading the body, so it bounds each read with
+`uploadIdleTimeout`. This relies on `statusWriter.Unwrap` — keep it on any
+`ResponseWriter` wrapper.
 
 ### Hub Proxy mode (`proxy.go`)
 

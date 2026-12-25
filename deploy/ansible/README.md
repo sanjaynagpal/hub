@@ -1,11 +1,9 @@
 # Ansible: mavenrepo fleet deployment
 
-Deploys `mavenrepo` (as a systemd service on loopback) plus nginx (TLS
-termination + reverse proxy, from [`../nginx/`](../nginx/)) to every host in
-the `mavenrepo_servers` group — currently just `mvn-dev-repo.slab.com`. This
-supersedes the manual copy/edit/install steps in `deploy/nginx/README.md` for
-any host managed by this playbook; that doc is still accurate for a one-off,
-hand-installed box.
+Deploys `mavenrepo` (a systemd service that terminates TLS itself on ports 443
+and 80) to every host in the `mavenrepo_servers` group — currently just
+`mvn-dev-repo.slab.com`. For a hand-installed box behind nginx instead, see
+`deploy/nginx/README.md`.
 
 ## Layout
 
@@ -15,7 +13,7 @@ hand-installed box.
 | `playbook.yml` | The whole deploy: build, install, configure, start |
 | `group_vars/mavenrepo_servers/vars.yml` | Non-secret defaults (domain, ports, paths, TLS mode) |
 | `group_vars/mavenrepo_servers/vault.yml.example` | Template for the vaulted secrets file (copy → fill in → `ansible-vault encrypt`) |
-| `templates/*.j2` | systemd units + nginx vhost, rendered per-host |
+| `templates/*.j2` | systemd units and LB config, rendered per-host |
 | `files/` | Build output lands here (`mavenrepo-linux-amd64`) — gitignored, not checked in |
 | `publish-artifact.yml` | Publishes one artifact version by placing files directly + running `mavenrepo -regen` — the operator's actual "add an artifact" workflow |
 | `group_vars/mavenrepo_lb/vars.yml` | Non-secret LB config (`mavenrepo_lb_port`, `mavenrepo_lb_backend_port`) — only read for hosts in the optional `mavenrepo_lb` group |
@@ -26,7 +24,7 @@ hand-installed box.
 1. **`-pass-file` flag added to `main.go`.** The server only took the write
    password as a bare `-pass` flag before, which would've sat in plaintext in
    the systemd unit and been visible to any local user via `ps`/`/proc`.
-   `-pass-file` points at a root-owned, mode-0600 file instead; the playbook
+   `-pass-file` points at a mode-0600 file owned by the service user instead; the playbook
    writes the vaulted password there rather than putting it on the command
    line. `-pass` still works for quick manual runs.
 2. **`cmd/acmeclient` (a minimal stdlib-only RFC 8555 ACME client) replaced
@@ -42,19 +40,15 @@ hand-installed box.
 3. **A systemd unit for `mavenrepo` itself didn't exist yet** (only the nginx
    cert-renewal timer did) — added as `templates/mavenrepo.service.j2`, run
    under a dedicated non-root `mavenrepo` system user with `ProtectSystem=strict`.
-4. **nginx vhost is now templated** (`templates/mavenrepo.conf.j2`) instead of
-   the static `deploy/nginx/mavenrepo.conf`, which needed hand-editing the
-   hostname per host — doesn't scale across a fleet.
-5. **`-read-only` flag added to `main.go`, enforced at nginx too.** This repo
-   holds artifacts an operator vets and publishes manually (e.g. a downloaded
-   `erlang-otp` release, not something on Maven Central), and `mvn deploy`
-   credential management (rotation, distributing them to every dev/CI job,
-   revocation) isn't worth the overhead at this write volume. So PUT/DELETE
-   are rejected outright (405) regardless of credentials, at two layers:
-   `-read-only` at mavenrepo itself, and a `limit_except GET HEAD { deny
-   all; }` block in `templates/mavenrepo.conf.j2` so nginx never even
-   forwards a write to the backend. Set `mavenrepo_read_only: false` in
-   `vars.yml` if `mvn deploy` credential management ever stops being the
+4. **Hub terminates TLS itself** (`-tls-cert`/`-tls-key`, `tls.go`), replacing
+   the nginx vhost this playbook used to install.
+5. **`-read-only` flag added to `main.go`.** This repo holds artifacts an
+   operator vets and publishes manually (e.g. a downloaded `erlang-otp`
+   release, not something on Maven Central), and `mvn deploy` credential
+   management (rotation, distributing them to every dev/CI job, revocation)
+   isn't worth the overhead at this write volume. So PUT/DELETE are rejected
+   outright (405) regardless of credentials. Set `mavenrepo_read_only: false`
+   in `vars.yml` if `mvn deploy` credential management ever stops being the
    harder problem for a given host.
 6. **`-regen <version-dir>` flag added to `main.go`.** The server's core
    behavior is regenerating `maven-metadata.xml` after every `PUT` — that
@@ -70,11 +64,18 @@ hand-installed box.
 Set in `group_vars/mavenrepo_servers/vars.yml` (non-secret, committed):
 
 - `mavenrepo_domain` — `mvn-dev-repo.slab.com`
-- `mavenrepo_tls_mode` — `self_signed` (default, for now) or `acme`. Flip
-  this once `acme_directory_url` points at the real internal CA — no code
-  changes needed, since ACME is a fixed protocol rather than a contract this
-  repo has to guess at.
-- `mavenrepo_bind_port`, `mavenrepo_install_dir`, `mavenrepo_data_dir`,
+- `mavenrepo_tls_mode` — `self_signed` (default, for now), `acme` or
+  `external` (see "Certificates from another process"). Use `acme` once
+  `acme_directory_url` points at the real internal CA — no code changes needed,
+  since ACME is a fixed protocol rather than a contract this repo has to guess
+  at.
+- `mavenrepo_external_cert_file` / `mavenrepo_external_key_file` — `external`
+  mode only.
+- `mavenrepo_https_port`, `mavenrepo_http_port`, `mavenrepo_hsts_max_age`,
+  `mavenrepo_tls_dir`, `mavenrepo_cert_dir`, `mavenrepo_acme_webroot`
+- `mavenrepo_disable_nginx` — `true` by default; stops and disables nginx so
+  Hub can take ports 80/443 (see "Moving off nginx")
+- `mavenrepo_install_dir`, `mavenrepo_data_dir`,
   `mavenrepo_system_user`/`_group`, `mavenrepo_read_auth`,
   `mavenrepo_self_signed_days`, `acme_directory_url`, `acme_eab_kid`
 - `acme_renew_before_days` / `acme_notify_before_days` — how close to the
@@ -186,12 +187,10 @@ TCP-passthrough load balancer instead:
 
 **How it works**: the LB's nginx uses the `stream{}` module (not `http{}`) to
 proxy raw TCP — it does **not** terminate TLS or inspect the request. Each
-backend's own nginx still does that independently (same
-`templates/mavenrepo.conf.j2` as the single-host case: TLS termination,
-`limit_except GET HEAD`). The LB just picks a backend from
-`upstream mavenrepo_backends` (round-robin, passive health checks only —
-open-source nginx has no active health checking) and forwards the encrypted
-bytes through untouched.
+backend's `mavenrepo` does that itself, as in the single-host case. The LB
+just picks a backend from `upstream mavenrepo_backends` (round-robin, passive
+health checks only — open-source nginx has no active health checking) and
+forwards the encrypted bytes through untouched.
 
 **Publishing now fans out automatically.** `publish-artifact.yml` targets
 `hosts: mavenrepo_servers` — with two hosts in that group, Ansible already
@@ -211,15 +210,44 @@ firewall manager, deliberately left out of this playbook).
 
 ## Notes
 
-- `mavenrepo` binds to `127.0.0.1` only — nginx is the only thing that should
-  ever see plaintext HTTP for this service.
-- Re-running the playbook is safe: binary/unit/config changes trigger
-  `restart mavenrepo` / `reload nginx` handlers; cert generation uses
-  `creates:` so an existing cert is left alone (self-signed certs aren't
-  re-issued on every run, and the CA-issued one is only re-fetched by the
-  `cert-renew.timer`, not by re-running this playbook).
-- Switching `mavenrepo_tls_mode` from `self_signed` to `acme` later
-  will not by itself replace an already-issued self-signed cert on disk
-  (same `creates:` guard) — delete
-  `/etc/nginx/certs/{{ mavenrepo_domain }}/fullchain.pem` on the host first,
-  or extend the play with a `state: absent` cleanup task when doing the cutover.
+- Re-running the playbook is safe: binary and unit changes restart
+  `mavenrepo`; cert generation uses `creates:` so an existing cert is left
+  alone (self-signed certs aren't re-issued on every run, and the CA-issued one
+  is only re-fetched by `cert-renew.timer`).
+- Switching `mavenrepo_tls_mode` from `self_signed` to `acme` later will not by
+  itself replace the self-signed cert on disk — delete
+  `{{ mavenrepo_cert_dir }}/fullchain.pem` on the host first.
+
+## Certificates from another process
+
+Set `mavenrepo_tls_mode: external` when something else obtains, monitors and
+renews the certificate. Set `mavenrepo_external_cert_file` and
+`mavenrepo_external_key_file` if it writes anywhere other than
+`{{ mavenrepo_cert_dir }}/`.
+
+That process must:
+
+- write a PEM chain (leaf first) and an unencrypted PEM key;
+- keep both readable by the `mavenrepo` user after every renewal (for example
+  owner `root`, group `mavenrepo`, key mode `0640`), along with the directories
+  above them, outside `/home`, `/root` and `/run/user`;
+- replace each file by renaming a new one into place;
+- have both files in place before the playbook runs. On a new host, the first
+  run creates the `mavenrepo` user and then fails at the certificate check;
+  deliver the files and run it again.
+
+`mavenrepo` re-reads changed files without a restart. It doesn't check expiry,
+so monitoring stays with that process. With two backends, deliver to both.
+
+In this mode the playbook never changes the files, and it disables a
+`cert-renew.timer` left from `acme` mode.
+
+## Moving off nginx
+
+On a host deployed by the earlier nginx-fronted playbook, one run does the
+cutover: it copies the certificate, key and ACME account from
+`/etc/nginx/certs/` (once), stops and disables nginx, removes the old vhost and
+restarts `mavenrepo` on ports 80/443. Expect a short outage between stopping
+nginx and the restart. nginx and `/etc/nginx/certs/` are left installed; to
+roll back, run `systemctl stop mavenrepo` on the host (it holds ports 80/443),
+then check out the previous revision and re-run its playbook.

@@ -34,14 +34,17 @@ With the committed defaults (`mavenrepo_read_only: true`,
 will:
 1. Cross-compile `mavenrepo` and copy it to `/opt/mavenrepo/bin/mavenrepo`.
 2. Create the `mavenrepo` system user/group and `/var/lib/mavenrepo/repo`.
-3. Install and start the `mavenrepo` systemd service (loopback-bound, `-read-only`).
-4. Install nginx, generate a self-signed cert, deploy the TLS vhost, and
-   start nginx.
+3. Generate a self-signed cert under `/etc/mavenrepo/tls/`.
+4. Install and start the `mavenrepo` systemd service (`-read-only`, HTTPS on
+   443, HTTP redirect on 80).
+
+A host that was deployed with nginx in front is migrated by the same run — see
+"Moving off nginx" in `deploy/ansible/README.md`.
 
 ### Verify it worked
 
 ```bash
-ssh mvn-dev-repo.slab.com systemctl status mavenrepo nginx
+ssh mvn-dev-repo.slab.com systemctl status mavenrepo
 curl -k https://mvn-dev-repo.slab.com/          # -k: self-signed cert, expected for now
 curl -k -X PUT https://mvn-dev-repo.slab.com/foo/bar/1.0/bar-1.0.jar -d test
 # ^ expect: 405 (read-only is working)
@@ -128,7 +131,6 @@ ansible-playbook playbook.yml
 
 - Binary or systemd unit changes → `mavenrepo` restarts automatically
   (Ansible handler).
-- nginx vhost changes → nginx reloads automatically.
 - An already-issued cert is left alone (`creates:` guard) — see §6 to force
   cert renewal.
 - Artifacts already on disk are untouched; this playbook never touches
@@ -144,7 +146,7 @@ browser click-through. To force reissue (e.g. it's about to expire, or the
 domain changed):
 
 ```bash
-ssh mvn-dev-repo.slab.com sudo rm -rf /etc/nginx/certs/mvn-dev-repo.slab.com
+ssh mvn-dev-repo.slab.com sudo rm -rf /etc/mavenrepo/tls/mvn-dev-repo.slab.com
 ansible-playbook playbook.yml
 ```
 
@@ -182,6 +184,21 @@ first and only contacts the CA once `acme_renew_before_days` are left, so
 this is unaffected by whether the CA issues short- or month-scale
 certificates. See [`acme-protocol.md`](acme-protocol.md) §9 for the details.
 
+### Certificates from another process
+
+Use this when something else obtains, monitors and renews the certificate.
+Set `mavenrepo_tls_mode: external`; see "Certificates from another process" in
+`deploy/ansible/README.md` for what that process has to do. To confirm a renewal
+was picked up, check the certificate being served, not the file:
+
+```bash
+openssl s_client -connect mvn-dev-repo.slab.com:443 -servername mvn-dev-repo.slab.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -enddate
+```
+
+If it's older than the file, `journalctl -u mavenrepo` shows why the reload
+failed.
+
 ## 7. Setting up the vault (only needed if you change a default)
 
 Not required for the committed defaults. Needed if you set
@@ -202,10 +219,12 @@ ansible-playbook playbook.yml --ask-vault-pass
 | `curl` fails TLS verification | Expected with the self-signed default — use `-k`, or see §6 |
 | `PUT`/`DELETE` returns 405 | Expected — this host is `-read-only` by design, not a bug. Use `publish-artifact.yml` (§3) instead |
 | `mavenrepo` service won't start | `journalctl -u mavenrepo -e`; check `/var/lib/mavenrepo/repo` ownership is `mavenrepo:mavenrepo` and the binary at `/opt/mavenrepo/bin/mavenrepo` is executable |
-| nginx 502/503 | `mavenrepo` isn't listening on `127.0.0.1:8080` — check `systemctl status mavenrepo`; confirm `-addr` in the unit matches nginx's `upstream` block |
+| Playbook fails at "Check that mavenrepo can read the external certificate and key" | A file is missing or unreadable by `mavenrepo` (check the parent directories too), the key is encrypted, or the pair doesn't match |
+| Served certificate is older than the one on disk | `journalctl -u mavenrepo` for `reload failed` — usually the renewal left the key unreadable by `mavenrepo`. Fix that before the next restart, or the service won't start |
+| Connection refused on 443 | Check `systemctl status mavenrepo`; `address already in use` in its log means something else (often nginx) holds port 80 or 443 |
+| TLS handshake fails, log says `no TLS certificate available yet` | `acme` mode and no certificate issued yet — check `journalctl -u cert-renew -e` |
 | Newly published artifact 404s | `-regen` may not have run, or ran against the wrong path — re-check the `mvn_group_id`/`mvn_artifact_id`/`mvn_version` passed to `publish-artifact.yml` against the actual directory under `mavenrepo_data_dir` |
 | `<latest>`/`<release>` not reflecting a new version | Same as above — metadata only updates when `-regen` runs; direct file placement without it leaves metadata stale |
-| nginx config test fails after a manual edit | `nginx -t` on the host for the specific error; manual edits to `/etc/nginx/conf.d/mavenrepo.conf` will be overwritten by the next `ansible-playbook playbook.yml` run regardless — fix it in `templates/mavenrepo.conf.j2` instead |
 | No renewal notification received | `journalctl -u cert-renew -e` for the actual `acmeclient` run — a failing `acme_notify_cmd` is logged but doesn't fail the unit (a broken hook shouldn't hide whether the cert itself renewed); check the hook script/webhook independently |
 | Cert not renewing as expiry approaches | `journalctl -u cert-renew -e`; confirm `acme_renew_before_days` isn't set lower than expected, and that `cert-renew.timer` is actually enabled (`systemctl status cert-renew.timer`) |
 
@@ -213,9 +232,7 @@ Useful commands on the host:
 
 ```bash
 journalctl -u mavenrepo -f          # tail mavenrepo logs
-journalctl -u nginx -f              # tail nginx logs
-systemctl status mavenrepo nginx cert-renew.timer
-nginx -t                            # validate nginx config
+systemctl status mavenrepo cert-renew.timer
 ls -la /var/lib/mavenrepo/repo/...  # inspect the repo tree directly
 ```
 

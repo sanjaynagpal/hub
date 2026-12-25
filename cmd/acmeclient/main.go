@@ -1,5 +1,7 @@
 // acmeclient — a minimal ACME (RFC 8555) client for provisioning the
-// mavenrepo nginx front's TLS certificate from an internal ACME-capable CA.
+// mavenrepo server's TLS certificate from an internal ACME-capable CA. The
+// certificate can be served by mavenrepo itself (-tls-cert) or by nginx; the
+// defaults suit nginx.
 // Go stdlib only, matching the rest of this repo.
 //
 // Replaces the earlier design (deploy/nginx/renew-cert.sh), which guessed at
@@ -7,9 +9,9 @@
 // ACME is a fixed protocol (RFC 8555) rather than a per-CA contract to
 // reverse-engineer, so this client works against any conformant CA (step-ca,
 // Vault PKI's ACME support, Let's Encrypt itself, etc.) without needing that
-// confirmation. Uses the HTTP-01 challenge, since nginx already serves plain
-// HTTP for the redirect-to-HTTPS vhost and can serve the challenge token from
-// a static webroot alongside it.
+// confirmation. Uses the HTTP-01 challenge, since the server on port 80 (which
+// redirects to HTTPS) can also serve the challenge token from a static
+// webroot.
 //
 // Every run checks the installed certificate's actual remaining validity
 // before doing anything else (see docs/acme-protocol.md §9): far from
@@ -71,7 +73,7 @@ func main() {
 	}
 	flag.StringVar(&cfg.Domain, "domain", cfg.Domain, "domain to request a certificate for (env DOMAIN)")
 	flag.StringVar(&cfg.DirectoryURL, "directory-url", cfg.DirectoryURL, "ACME directory URL of the internal CA (env ACME_DIRECTORY_URL)")
-	flag.StringVar(&cfg.Webroot, "webroot", cfg.Webroot, "directory nginx serves for HTTP-01 challenges; .well-known/acme-challenge/<token> is written under it (env ACME_WEBROOT)")
+	flag.StringVar(&cfg.Webroot, "webroot", cfg.Webroot, "directory served for HTTP-01 challenges (nginx, or mavenrepo -acme-webroot); .well-known/acme-challenge/<token> is written under it (env ACME_WEBROOT)")
 	flag.StringVar(&cfg.CertDir, "cert-dir", cfg.CertDir, "output directory for privkey.pem/fullchain.pem (default /etc/nginx/certs/<domain>)")
 	flag.StringVar(&cfg.AccountKeyFile, "account-key", cfg.AccountKeyFile, "path to the persistent ACME account key (created if missing) (env ACME_ACCOUNT_KEY_FILE)")
 	flag.StringVar(&cfg.Contact, "contact", cfg.Contact, "optional contact email registered with the account (env ACME_CONTACT)")
