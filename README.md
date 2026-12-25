@@ -74,9 +74,9 @@ A `PUT` that delivers no data for 60 seconds is aborted with 408, with or withou
 
 **Health check.** `GET /-/hub/health` needs no authentication and returns JSON such as `{"status":"ok","mode":"hub"}`, with 503 if the repository root can't be read. With TLS it includes `certExpires`. A proxy or mirror adds `upstreamConnected`, `synced` (the last full comparison with the upstream succeeded) and `lastSync`. Those three don't change the status code, because Hub keeps serving its cache without the upstream, so monitor the fields themselves.
 
-**Shutdown.** On SIGINT or SIGTERM, Hub stops accepting connections and gives requests in progress `-shutdown-timeout` to finish. An upload still running then is cut off and its partial file removed. `docker stop` waits only 10 seconds by default; use `docker stop -t 40`.
+**Shutdown.** On SIGINT or SIGTERM, Hub stops accepting connections and gives requests in progress `-shutdown-timeout` to finish. An upload still running then is cut off and discarded. `docker stop` waits only 10 seconds by default; use `docker stop -t 40`.
 
-**Release protection.** With `-immutable-releases`, a file that already exists outside a `-SNAPSHOT` version directory can't be uploaded again. Re-deploying a release, including retrying a partly successful deploy, gets 409; `DELETE` the files first if that's intended. It doesn't restrict `DELETE`. A crash in the middle of an upload can leave a partial file that then has to be deleted.
+**Release protection.** With `-immutable-releases`, a file that already exists outside a `-SNAPSHOT` version directory can't be uploaded again. Re-deploying a release, including retrying a partly successful deploy, gets 409; `DELETE` the files first if that's intended. It doesn't restrict `DELETE`.
 
 ## Proxy mode
 
@@ -260,6 +260,7 @@ could plant one.
 - Constant-time credential comparison (`crypto/subtle`) — no timing side channel on `-user`/`-pass`.
 - `-read-only` (see above).
 - Stalled uploads are aborted after 60 seconds without data.
+- Uploads are written to `<root>/.hub-uploads/` (hidden from clients and mirrors, emptied at startup) and renamed into place when complete, so a partial or failed upload never replaces or appears as an artifact.
 - `-pass-file` keeps the write password off argv/`ps`/unit files.
 - `-max-upload-size` (default 500 MiB) caps `PUT` body size at the app layer via `http.MaxBytesReader`, independent of any reverse-proxy limit; a request over the cap gets 413 and no partial file is left on disk.
 - Explicit `ReadHeaderTimeout`/`IdleTimeout` on the HTTP server, guarding against slowloris-style connections that hold sockets open by trickling headers in slowly. `ReadTimeout`/`WriteTimeout` are deliberately left unset so they don't cap large legitimate artifact transfers.

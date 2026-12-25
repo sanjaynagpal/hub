@@ -117,7 +117,18 @@ func startServe(t *testing.T, timeout time.Duration, handler http.Handler, onShu
 	return "", nil, nil
 }
 
-// beginUpload sends half of a 10-byte PUT and waits for the file to appear.
+// staged lists the uploads in progress.
+func staged(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(repoRoot, stagingDir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// beginUpload sends half of a 10-byte PUT, waits for its temp file to appear,
+// and returns the connection and the path the upload will end up at.
 func beginUpload(t *testing.T, addr string) (net.Conn, string) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
@@ -128,7 +139,7 @@ func beginUpload(t *testing.T, addr string) (net.Conn, string) {
 	io.WriteString(conn, "PUT /g/a/1.0/a-1.0.jar HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello")
 	file := filepath.Join(repoRoot, "g", "a", "1.0", "a-1.0.jar")
 	for range 100 {
-		if _, err := os.Stat(file); err == nil {
+		if len(staged(t)) == 1 {
 			return conn, file
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -182,6 +193,9 @@ func TestShutdownTimeoutRemovesPartialUpload(t *testing.T) {
 	waitServe(t, done)
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatalf("partial file left behind: %v", err)
+	}
+	if left := staged(t); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
 	}
 }
 

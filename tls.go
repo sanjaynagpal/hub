@@ -131,8 +131,10 @@ func run(ctx context.Context, timeout time.Duration, onShutdown func(), servers 
 		})
 	}
 	wg.Wait()
-	// An upload that was cut off still holds mu while it removes its partial
-	// file; don't exit before it has.
+	// Don't exit before a cut-off upload has removed its temp file, or while
+	// metadata is being written.
+	uploadsInProgress.Lock()
+	defer uploadsInProgress.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
 	return nil

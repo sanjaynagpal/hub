@@ -93,7 +93,7 @@ used on this host; see the non-goals note in §2. In standalone mode, one
 | Method | Handling |
 |---|---|
 | `GET`/`HEAD` | `http.FileServer(http.Dir(repoRoot))` — directory listing and file serving come from the stdlib for free |
-| `PUT` | `handlePut` — writes the uploaded file, then triggers metadata regeneration (disabled entirely under `-read-only`, see §6) |
+| `PUT` | `handlePut` — stages the upload, renames it into place, then triggers metadata regeneration (disabled entirely under `-read-only`, see §6) |
 | `DELETE` | `handleDelete` — removes a file (also disabled under `-read-only`) |
 
 Every filesystem-touching request path is resolved through `safePath`
@@ -280,10 +280,6 @@ unit file, writes would be open, since no write credentials are provisioned.
   actually speaks ACME and has an EAB requirement, if any. If the CA's
   certificates arrive through another process instead, use
   `mavenrepo_tls_mode: external`.
-- **Writes on a writeable host**: the server holds its write lock while a `PUT`
-  body streams in, and writes straight to the final path, so a slow upload
-  delays other writes and readers can see a partial file. Not reachable here
-  under `-read-only`.
 - **Snapshot support is present but unused here**: the metadata regeneration
   logic handles `-SNAPSHOT` versions (timestamped and literal), but this
   deployment's use case (vetted, versioned third-party releases) doesn't
