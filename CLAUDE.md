@@ -68,7 +68,8 @@ on method:
   (directory listing comes for free from the stdlib).
 - `PUT` → `handlePut`: writes the uploaded file, then triggers metadata
   regeneration.
-- `DELETE` → `handleDelete`: removes a file.
+- `DELETE` → `handleDelete`: removes a file, then regenerates metadata if it
+  was an artifact.
 
 Auth (`authOK`) is HTTP Basic, checked only for writes unless `-read-auth` is
 set; comparisons use `crypto/subtle` to stay constant-time. All writes go
@@ -182,8 +183,8 @@ regenerated from what's actually on disk instead (`isMetadataName` check in
   `<snapshotVersion>` entries.
 - `regenArtifact` lists version subdirectories (via `dirHasArtifact`, which
   ignores metadata/checksum files so empty-of-real-content dirs don't count),
-  orders them with `compareVersion` (a Maven-ish numeric/qualifier version
-  comparator — `-SNAPSHOT` sorts before its release), and picks `latest`
+  orders them with `compareVersion` (Maven's version ordering — `-SNAPSHOT` and
+  `-rc1` sort before the release), and picks `latest`
   (last in order) and `release` (last non-`-SNAPSHOT`).
 - Every metadata write goes through `writeMeta`, which also writes matching
   `.md5`/`.sha1` sidecars (`writeChecksums`) so checksum-verifying clients
