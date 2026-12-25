@@ -37,10 +37,15 @@ import (
 )
 
 const (
-	upstreamFetchTimeout = 60 * time.Second // bounds one-shot fetches/polls only, never the event stream
-	reconnectBackoffMin  = 1 * time.Second
-	reconnectBackoffMax  = 30 * time.Second
+	// upstreamIdleTimeout is how long a one-shot request to the upstream may
+	// wait without receiving anything. It never limits the total transfer time,
+	// so a large file on a slow link still completes.
+	upstreamIdleTimeout = 60 * time.Second
+	reconnectBackoffMin = 1 * time.Second
+	reconnectBackoffMax = 30 * time.Second
 )
+
+var errUpstreamStalled = errors.New("upstream stopped responding")
 
 // proxyState holds a Hub Proxy's cache root, upstream connection info, and
 // in-flight-fetch bookkeeping. A Hub Mirror (mirror == true) is a Hub Proxy
@@ -52,7 +57,8 @@ type proxyState struct {
 	upstream     *url.URL
 	upstreamUser string
 	upstreamPass string
-	httpClient   *http.Client // Timeout intentionally unset; every call bounds itself via context
+	httpClient   *http.Client // Timeout intentionally unset; one-shot requests go through do
+	fetchIdle    time.Duration
 	syncInterval time.Duration
 
 	mirror            bool
@@ -84,6 +90,7 @@ func newProxyState(root string, upstream *url.URL, user, pass string, syncInterv
 		upstreamUser:      user,
 		upstreamPass:      pass,
 		httpClient:        &http.Client{}, // no Timeout: would also bound the event stream
+		fetchIdle:         upstreamIdleTimeout,
 		syncInterval:      syncInterval,
 		mirror:            mirror,
 		mirrorConcurrency: mirrorConcurrency,
@@ -144,7 +151,7 @@ func (p *proxyState) serveOrFetch(w http.ResponseWriter, r *http.Request, fileSe
 	result := p.fetchAndCache(r.Context(), relPath)
 	switch {
 	case result.err != nil:
-		if errors.Is(result.err, context.DeadlineExceeded) {
+		if errors.Is(result.err, errUpstreamStalled) || errors.Is(result.err, context.DeadlineExceeded) {
 			http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
 		} else {
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -160,9 +167,7 @@ func (p *proxyState) serveOrFetch(w http.ResponseWriter, r *http.Request, fileSe
 // used only for directory-shaped requests, which can't share a path with a
 // cached file.
 func (p *proxyState) proxyThrough(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(context.Background(), upstreamFetchTimeout)
-	defer cancel()
-	body, status, _, err := p.doUpstreamGet(ctx, strings.TrimPrefix(r.URL.Path, "/"))
+	body, status, _, err := p.doUpstreamGet(context.Background(), strings.TrimPrefix(r.URL.Path, "/"))
 	if err != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
@@ -197,9 +202,7 @@ func (p *proxyState) fetchAndCache(ctx context.Context, relPath string) fetchRes
 	p.inflight[relPath] = f
 	p.fetchMu.Unlock()
 
-	fetchCtx, cancel := context.WithTimeout(context.Background(), upstreamFetchTimeout)
-	defer cancel()
-	f.result = p.doFetchAndStore(fetchCtx, relPath)
+	f.result = p.doFetchAndStore(context.Background(), relPath)
 
 	p.fetchMu.Lock()
 	delete(p.inflight, relPath) // unconditional: a failed fetch must be retryable
@@ -289,12 +292,58 @@ func (p *proxyState) doUpstreamGet(ctx context.Context, relPath string) (body io
 	if p.upstreamUser != "" {
 		req.SetBasicAuth(p.upstreamUser, p.upstreamPass)
 	}
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.do(req)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	mtime, _ = strconv.ParseInt(resp.Header.Get(mtimeHeader), 10, 64)
 	return resp.Body, resp.StatusCode, mtime, nil
+}
+
+// do sends a one-shot request, aborting it with errUpstreamStalled if the
+// upstream goes quiet for fetchIdle, either before the response or during the
+// body. The returned body must be closed.
+func (p *proxyState) do(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(p.fetchIdle, func() { cancel(errUpstreamStalled) })
+	resp, err := p.httpClient.Do(req.WithContext(ctx))
+	timer.Stop()
+	if err != nil {
+		if context.Cause(ctx) == errUpstreamStalled {
+			err = errUpstreamStalled
+		}
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &idleBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, timer: timer, idle: p.fetchIdle}
+	return resp, nil
+}
+
+// idleBody runs the idle timer only while a Read is waiting, so time the
+// caller spends writing what it read doesn't count against the upstream.
+type idleBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+	idle   time.Duration
+}
+
+func (b *idleBody) Read(buf []byte) (int, error) {
+	b.timer.Reset(b.idle)
+	n, err := b.ReadCloser.Read(buf)
+	b.timer.Stop()
+	if err != nil && err != io.EOF && context.Cause(b.ctx) == errUpstreamStalled {
+		err = errUpstreamStalled
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.timer.Stop()
+	b.cancel(nil)
+	return err
 }
 
 // join performs the mandatory initial connection to the upstream's event
@@ -509,9 +558,7 @@ func (p *proxyState) pollOnce(ctx context.Context) {
 		if err != nil {
 			return nil
 		}
-		fetchCtx, cancel := context.WithTimeout(ctx, upstreamFetchTimeout)
-		body, status, _, err := p.doUpstreamGet(fetchCtx, relPath)
-		cancel()
+		body, status, _, err := p.doUpstreamGet(ctx, relPath)
 		if err != nil {
 			return nil
 		}
@@ -588,8 +635,6 @@ func (p *proxyState) runSync(ctx context.Context) {
 // is defined in main.go, shared with the hub-side handler that produces it).
 // Any incomplete response is an error, never a shorter listing.
 func (p *proxyState) fetchManifest(ctx context.Context) ([]manifestEntry, error) {
-	ctx, cancel := context.WithTimeout(ctx, upstreamFetchTimeout)
-	defer cancel()
 	u := *p.upstream
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/-/hub/manifest"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -599,7 +644,7 @@ func (p *proxyState) fetchManifest(ctx context.Context) ([]manifestEntry, error)
 	if p.upstreamUser != "" {
 		req.SetBasicAuth(p.upstreamUser, p.upstreamPass)
 	}
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.do(req)
 	if err != nil {
 		return nil, err
 	}

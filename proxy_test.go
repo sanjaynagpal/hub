@@ -438,6 +438,64 @@ func TestTruncatedManifestDeletesNothing(t *testing.T) {
 	}
 }
 
+// The idle timeout bounds gaps in a download, not its total length.
+func TestUpstreamDownloadIdleTimeout(t *testing.T) {
+	const idle = 500 * time.Millisecond
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		send := func() {
+			io.WriteString(w, "x")
+			w.(http.Flusher).Flush()
+		}
+		switch r.URL.Path {
+		case "/slow.jar": // longer than idle in total, never idle that long
+			for range 8 {
+				send()
+				time.Sleep(100 * time.Millisecond)
+			}
+		case "/stalls-midway.jar":
+			send()
+			<-r.Context().Done()
+		case "/never-answers.jar":
+			<-r.Context().Done()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := newProxyState(t.TempDir(), u, "", "", time.Minute, false, 1)
+	px.fetchIdle = idle
+	srv := httptest.NewServer(newProxyHandler(px, "", "", false))
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		cached string
+	}{
+		{"slow.jar", http.StatusOK, "xxxxxxxx"},
+		{"stalls-midway.jar", http.StatusGatewayTimeout, ""},
+		{"never-answers.jar", http.StatusGatewayTimeout, ""},
+	} {
+		resp, err := http.Get(srv.URL + "/" + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Errorf("%s: status %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
+		got, _ := os.ReadFile(filepath.Join(px.root, tc.path))
+		if string(got) != tc.cached {
+			t.Errorf("%s: cached %q, want %q", tc.path, got, tc.cached)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(px.root, ".hub-fetch-*")); len(left) != 0 {
+		t.Errorf("temp files left behind: %v", left)
+	}
+}
+
 // A connection that stays open but says nothing is dropped and redialed.
 func TestSilentEventStreamReconnects(t *testing.T) {
 	var connects atomic.Int32
