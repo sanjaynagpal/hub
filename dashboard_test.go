@@ -99,6 +99,8 @@ func TestDashboardPageAndTraffic(t *testing.T) {
 	dashGet(t, srv.URL+healthPath) // not counted
 
 	code, page := dashGet(t, srv.URL+dashboardPath)
+	// A Windows checkout can give the embedded page CRLF line endings.
+	page = strings.ReplaceAll(page, "\r\n", "\n")
 	if code != http.StatusOK {
 		t.Fatalf("status %d", code)
 	}
