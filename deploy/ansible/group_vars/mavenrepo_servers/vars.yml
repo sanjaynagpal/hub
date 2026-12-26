@@ -16,7 +16,17 @@ mavenrepo_install_dir: /opt/mavenrepo
 mavenrepo_data_dir: /var/lib/mavenrepo/repo
 mavenrepo_system_user: mavenrepo
 mavenrepo_system_group: mavenrepo
+# Hub's log (it includes client IP addresses) is deleted after this long, or
+# sooner if it reaches the size limit.
+mavenrepo_log_retention_days: 15
+mavenrepo_log_max_size: 2G
 mavenrepo_read_auth: false
+# Status page at /-/hub/dashboard; public unless mavenrepo_read_auth is true.
+mavenrepo_dashboard: false
+# Client IPs on the live downloads page even without read auth.
+mavenrepo_live_addresses: false
+# Searchable artifact list at /-/hub/catalog; same visibility as the dashboard.
+mavenrepo_catalog: false
 
 # Settled decision, not a placeholder default: `mvn deploy` credential
 # management (rotation, distribution to every developer/CI job, revocation)

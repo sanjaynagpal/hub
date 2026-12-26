@@ -25,18 +25,19 @@ const stagingDir = ".hub-uploads"
 // for cut-off ones to remove their temp files. Lock it before mu.
 var uploadsInProgress sync.RWMutex
 
-// isStaging reports whether rel, a path relative to the root in either slash
-// style, is the staging directory or inside it.
-func isStaging(rel string) bool {
+// isInternal reports whether rel, a path relative to the root in either slash
+// style, is one of Hub's own directories (stagingDir, dataDir) or inside one.
+func isInternal(rel string) bool {
 	first, _, _ := strings.Cut(strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(rel)), "/"), "/")
-	return strings.EqualFold(first, stagingDir) // some filesystems ignore case
+	// Some filesystems ignore case.
+	return strings.EqualFold(first, stagingDir) || strings.EqualFold(first, dataDir)
 }
 
-// repoFS is http.Dir without the staging directory.
+// repoFS is http.Dir without Hub's own directories.
 type repoFS struct{ http.Dir }
 
 func (r repoFS) Open(name string) (http.File, error) {
-	if isStaging(name) {
+	if isInternal(name) {
 		return nil, fs.ErrNotExist
 	}
 	f, err := r.Dir.Open(name)
@@ -46,14 +47,14 @@ func (r repoFS) Open(name string) (http.File, error) {
 	return rootDir{f}, nil
 }
 
-// rootDir leaves the staging directory out of the root's listing.
+// rootDir leaves Hub's own directories out of the root's listing.
 type rootDir struct{ http.File }
 
 func (d rootDir) Readdir(n int) ([]fs.FileInfo, error) {
 	infos, err := d.File.Readdir(n)
 	visible := infos[:0]
 	for _, info := range infos {
-		if !isStaging(info.Name()) {
+		if !isInternal(info.Name()) {
 			visible = append(visible, info)
 		}
 	}

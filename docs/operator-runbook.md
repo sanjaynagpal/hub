@@ -196,7 +196,7 @@ openssl s_client -connect mvn-dev-repo.slab.com:443 -servername mvn-dev-repo.sla
   | openssl x509 -noout -enddate
 ```
 
-If it's older than the file, `journalctl -u mavenrepo` shows why the reload
+If it's older than the file, `journalctl --namespace=mavenrepo -u mavenrepo` shows why the reload
 failed.
 
 ## 7. Setting up the vault (only needed if you change a default)
@@ -218,9 +218,9 @@ ansible-playbook playbook.yml --ask-vault-pass
 |---|---|
 | `curl` fails TLS verification | Expected with the self-signed default — use `-k`, or see §6 |
 | `PUT`/`DELETE` returns 405 | Expected — this host is `-read-only` by design, not a bug. Use `publish-artifact.yml` (§3) instead |
-| `mavenrepo` service won't start | `journalctl -u mavenrepo -e`; check `/var/lib/mavenrepo/repo` ownership is `mavenrepo:mavenrepo` and the binary at `/opt/mavenrepo/bin/mavenrepo` is executable |
+| `mavenrepo` service won't start | `journalctl --namespace=mavenrepo -u mavenrepo -e`; check `/var/lib/mavenrepo/repo` ownership is `mavenrepo:mavenrepo` and the binary at `/opt/mavenrepo/bin/mavenrepo` is executable |
 | Playbook fails at "Check that mavenrepo can read the external certificate and key" | A file is missing or unreadable by `mavenrepo` (check the parent directories too), the key is encrypted, or the pair doesn't match |
-| Served certificate is older than the one on disk | `journalctl -u mavenrepo` for `reload failed` — usually the renewal left the key unreadable by `mavenrepo`. Fix that before the next restart, or the service won't start |
+| Served certificate is older than the one on disk | `journalctl --namespace=mavenrepo -u mavenrepo` for `reload failed` — usually the renewal left the key unreadable by `mavenrepo`. Fix that before the next restart, or the service won't start |
 | Connection refused on 443 | Check `systemctl status mavenrepo`; `address already in use` in its log means something else (often nginx) holds port 80 or 443 |
 | TLS handshake fails, log says `no TLS certificate available yet` | `acme` mode and no certificate issued yet — check `journalctl -u cert-renew -e` |
 | Newly published artifact 404s | `-regen` may not have run, or ran against the wrong path — re-check the `mvn_group_id`/`mvn_artifact_id`/`mvn_version` passed to `publish-artifact.yml` against the actual directory under `mavenrepo_data_dir` |
@@ -232,10 +232,16 @@ Useful commands on the host:
 
 ```bash
 curl -ks https://localhost/-/hub/health   # status and certificate expiry
-journalctl -u mavenrepo -f          # tail mavenrepo logs
+journalctl --namespace=mavenrepo -u mavenrepo -f          # tail mavenrepo logs
 systemctl status mavenrepo cert-renew.timer
 ls -la /var/lib/mavenrepo/repo/...  # inspect the repo tree directly
 ```
+
+**Log retention.** Hub's log has its own journal, kept for
+`mavenrepo_log_retention_days` (15) and at most `mavenrepo_log_max_size`, and
+isn't copied to syslog. Plain `journalctl -u mavenrepo` shows only entries from
+before this was set up. Those, and any copies in syslog files, follow the host's
+own retention; check them once after upgrading.
 
 ## 9. Access model
 

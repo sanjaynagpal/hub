@@ -76,7 +76,7 @@ Set in `group_vars/mavenrepo_servers/vars.yml` (non-secret, committed):
 - `mavenrepo_disable_nginx` — `true` by default; stops and disables nginx so
   Hub can take ports 80/443 (see "Moving off nginx")
 - `mavenrepo_install_dir`, `mavenrepo_data_dir`,
-  `mavenrepo_system_user`/`_group`, `mavenrepo_read_auth`,
+  `mavenrepo_system_user`/`_group`, `mavenrepo_read_auth`, `mavenrepo_log_retention_days`, `mavenrepo_log_max_size`, `mavenrepo_dashboard`, `mavenrepo_live_addresses`, `mavenrepo_catalog`,
   `mavenrepo_self_signed_days`, `acme_directory_url`, `acme_eab_kid`
 - `acme_renew_before_days` / `acme_notify_before_days` — how close to the
   certificate's *actual* expiry (not an assumed lifetime — acmeclient checks
