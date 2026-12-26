@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Hub dashboard</title>
+<style>
+  :root {
+    color-scheme: light dark; font: 16px/1.4 system-ui, sans-serif;
+    --bg: light-dark(#f4f5f6, #121416); --card: light-dark(#fff, #1b1e21);
+    --border: light-dark(#dcdfe3, #2e3338); --grid: light-dark(#e3e6e9, #31363b);
+    --text: light-dark(#1b1e21, #e8eaec); --muted: light-dark(#5b626a, #9aa2ab);
+    --ok: light-dark(#1f7a44, #4cc47c); --warn: light-dark(#94600a, #e2a93b);
+    --danger: light-dark(#b3261e, #f2766f); --series: light-dark(#2563b0, #5b9ce6);
+  }
+  body { margin: 0; background: var(--bg); color: var(--text) }
+  header, main { max-width: 75rem; margin: 0 auto; padding: 0 1.5rem }
+  header { padding-block: 2rem 1.25rem }
+  h1 { margin: 0 0 .25rem; font-size: 1.6rem }
+  header p { margin: 0; color: var(--muted) }
+  a { color: var(--series) }
+  main { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.25rem; padding-bottom: 3rem }
+  .card { margin: 0; padding: 1rem 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: .5rem; min-width: 0 }
+  .span-2 { grid-column: span 2 }
+  .span-4 { grid-column: 1 / -1 }
+  @media (width < 60rem) {
+    main { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+    .span-2, .span-4 { grid-column: 1 / -1 }
+  }
+  h2, caption { margin: 0 0 1rem; text-align: start; font: bold 1.1rem system-ui, sans-serif }
+  small, caption small { display: block; font: normal .85rem system-ui, sans-serif; color: var(--muted) }
+  h2 small { margin-top: .15rem }
+
+  .stat h2 { margin: 0; font-weight: normal; color: var(--muted); font-size: 1rem }
+  .stat data { display: block; margin: .35rem 0 0; font-size: 1.75rem }
+
+  .status dl { display: flex; flex-wrap: wrap; gap: .75rem 2.5rem; margin: 0 }
+  .status dt { font-size: .85rem; color: var(--muted) }
+  .status dd { margin: 0; font-weight: bold }
+  .status dd.ok::before { content: "✓ "; color: var(--ok) }
+  .status dd.warn::before { content: "! "; color: var(--warn) }
+  .status dd.danger::before { content: "✕ "; color: var(--danger) }
+
+  /* Column chart */
+  .cols { --h: 12rem; display: grid; grid-template-columns: minmax(0, 1fr); padding-left: 3rem; font-size: .8rem; border-spacing: 0 }
+  .cols caption { margin-left: -3rem }
+  .cols thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .cols tbody {
+    display: flex; position: relative; height: var(--h); margin-bottom: 1.75rem; border-bottom: 1px solid var(--grid);
+    background: linear-gradient(var(--grid) 1px, transparent 0) 0 0 / 100% calc(var(--h) / 4);
+  }
+  .cols tbody::before {
+    content: counter(y4) "\A" counter(y3) "\A" counter(y2) "\A" counter(y1) "\A" counter(y0);
+    counter-reset: y4 var(--max) y3 calc(var(--max) * 3 / 4) y2 calc(var(--max) / 2) y1 calc(var(--max) / 4) y0 0;
+    position: absolute; right: 100%; bottom: calc(var(--h) / -8); padding-right: .5rem; white-space: pre; line-height: calc(var(--h) / 4); text-align: end; color: var(--muted);
+  }
+  .cols tr { flex: 1; min-width: 0; position: relative }
+  .cols th { position: absolute; top: 100%; left: 0; width: 100%; display: grid; grid-template-columns: 0; justify-items: center; padding: .3rem 0 0; font-weight: normal; color: var(--muted) }
+  .cols td {
+    --bar: calc(var(--v) / var(--max) * var(--h));
+    display: flex; height: 100%; box-sizing: border-box; padding: 0 0 calc(var(--bar) + .2rem); align-items: flex-end; justify-content: center;
+    background: linear-gradient(var(--series) 0 0) bottom / calc(100% - 3px) var(--bar) no-repeat; font-size: 0; white-space: nowrap;
+  }
+  .cols tbody:has(tr:hover) tr:not(:hover) td { opacity: .4 }
+  .cols tr:hover th { color: var(--text) }
+  .cols tr:hover td { font-size: .8rem; font-weight: bold }
+  @media (width < 60rem) { .cols tr:nth-child(odd) th { visibility: hidden } }
+  @media (width < 36rem) { .cols tr:not(:nth-child(4n)) th { visibility: hidden } }
+
+  /* Meters */
+  .meters label { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: .35rem 1rem; margin-bottom: .9rem }
+  .meters label span { overflow-wrap: anywhere }
+  .meters label small { font-variant-numeric: tabular-nums }
+  meter { --track: light-dark(#e8eaed, #2e3338); grid-column: 1 / -1; display: block; width: 100%; height: .6rem; appearance: none; border: 0; border-radius: .3rem; background: var(--track); overflow: hidden }
+  meter::-webkit-meter-bar { height: 100%; border: 0; border-radius: inherit; background: var(--track) }
+  meter::-webkit-meter-optimum-value { background: var(--series) }
+  meter::-moz-meter-bar { background: var(--series) }
+
+  /* Heatmap: darker is more recent; versions never downloaded are dashed */
+  .week { --fill: var(--series); --ink: light-dark(#fff, #0b0d0f) }
+  .month { --fill: color-mix(in srgb, var(--series) 50%, var(--card)) }
+  .older { --fill: color-mix(in srgb, var(--series) 20%, var(--card)) }
+  .never { --edge: 1px dashed var(--muted) }
+  .new { --edge: 2px solid var(--series) }
+  .heat { width: 100%; border-collapse: collapse; font-size: .85rem }
+  .heat th { width: 18rem; padding: .2rem 1rem .2rem 0; text-align: start; vertical-align: top; font-weight: normal; overflow-wrap: anywhere }
+  .heat thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .heat ul { display: flex; flex-wrap: wrap; gap: 2px; margin: 0; padding: .1rem 0; list-style: none; align-items: center }
+  .key { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: 0 0 1rem; padding: 0; list-style: none; font-size: .85rem; color: var(--muted) }
+  .key li::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .35rem; vertical-align: -1px; border-radius: 3px; box-sizing: border-box; background: var(--fill, transparent); border: var(--edge, 0) }
+  .heat a { display: block; box-sizing: border-box; min-width: 4.5rem; height: 1.7rem; padding: 0 .4rem; border: var(--edge, 1px solid transparent); border-radius: 3px; background: var(--fill, transparent); color: var(--ink, var(--text)); line-height: 1.55rem; text-align: center; text-decoration: none; font-variant-numeric: tabular-nums }
+  .heat a:hover, .heat a:focus-visible { outline: 2px solid var(--text) }
+
+  .scroll { overflow-x: auto }
+  .list { width: 100%; border-collapse: collapse; font-size: .9rem }
+  .list th, .list td { padding: .35rem .75rem .35rem 0; border-bottom: 1px solid var(--grid); text-align: start; vertical-align: top }
+  .list th { font-weight: normal; color: var(--muted) }
+  .list td:first-child { overflow-wrap: anywhere }
+  .list .num { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hub dashboard</h1>
+  <p>Running as a {{.Mode}} for {{.Uptime}}. Refreshes every 30 seconds. Times are UTC. <a href="../../">Browse the repository</a> · <a href="live">Live downloads</a>{{if .Catalog}} · <a href="catalog">Catalog</a>{{end}}</p>
+</header>
+<main>
+  <section class="card status span-4">
+    <dl>
+      {{- range .Status}}
+      <div><dt>{{.Label}}</dt><dd class="{{.State}}">{{.Value}}</dd></div>
+      {{- end}}
+    </dl>
+  </section>
+
+  <article class="card stat"><h2>Artifacts</h2><data value="{{.Repo.Artifacts}}">{{.Repo.Artifacts}}</data></article>
+  <article class="card stat"><h2>Versions</h2><data value="{{.Repo.Versions}}">{{.Repo.Versions}}</data></article>
+  <article class="card stat"><h2>Files</h2><data value="{{.Repo.Files}}">{{.Repo.Files}}</data></article>
+  <article class="card stat"><h2>Size on disk</h2><data value="{{.Repo.Files}}">{{.Size}}</data></article>
+
+  <section class="card span-4">
+    <table class="cols" style="--max:{{.HoursMax}}">
+      <caption>Requests per hour<small>The last 24 hours, counted since the server started. Hover a column for its value.</small></caption>
+      <thead><tr><th>Hour<th>Requests</thead>
+      <tbody>
+        {{- range .Hours}}
+        <tr><th>{{.Label}}<td style="--v:{{.Requests}}">{{.Requests}}
+        {{- end}}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card span-2 scroll">
+    <table class="list">
+      <caption>Requests since start<small>Hub's own /-/ endpoints are not counted.</small></caption>
+      <tbody>
+        <tr><th>Reads<td class="num">{{.Traffic.Reads}}
+        <tr><th>Uploads<td class="num">{{.Traffic.Writes}}
+        <tr><th>Deletes<td class="num">{{.Traffic.Deletes}}
+        <tr><th>Not found (404)<td class="num">{{.Traffic.NotFound}}
+        <tr><th>Refused (other 4xx)<td class="num">{{.Traffic.Refused}}
+        <tr><th>Server errors (5xx)<td class="num">{{.Traffic.ServerErrors}}
+        <tr><th>Total<td class="num">{{.Traffic.Requests}}
+        <tr><th>Sent<td class="num">{{.Out}}
+        <tr><th>Received in uploads<td class="num">{{.In}}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card meters span-2">
+    <h2>Size by group<small>Each group's share of the space used.</small></h2>
+    {{- range .Groups}}
+    <label><span>{{.Name}}</span><small>{{.Size}}</small><meter value="{{.Bytes}}" max="{{$.GroupTotal}}">{{.Size}}</meter></label>
+    {{- else}}
+    <p>The repository is empty.</p>
+    {{- end}}
+  </section>
+
+  {{- with .Cache}}
+  <section class="card meters span-4">
+    <h2>Cache hit rate<small>File requests answered from disk, since start.</small></h2>
+    {{- if .Lookups}}
+    <label><span>{{.Percent}}%</span><small>{{.Hits}} of {{.Lookups}} requests</small><meter value="{{.Hits}}" max="{{.Lookups}}">{{.Percent}}%</meter></label>
+    {{- else}}
+    <p>No file requests yet.</p>
+    {{- end}}
+  </section>
+  {{- end}}
+
+  {{- with .Heat}}
+  <section class="card span-4">
+    <h2>Download freshness<small>Each artifact's versions, newest first. Artifacts that have gone longest without a download are at the top. Hover a version for its date. Tracking since {{.Since}}.</small></h2>
+    <ul class="key">
+      <li class="week">last 7 days
+      <li class="month">last 30 days
+      <li class="older">longer ago
+      <li class="never">not since tracking began
+      <li class="new">added this week, not downloaded yet
+    </ul>
+    {{- if .Rows}}
+    <table class="heat">
+      <thead><tr><th>Artifact<th>Versions</thead>
+      <tbody>
+        {{- range .Rows}}
+        <tr><th scope="row">{{.Name}}<td><ul>
+          {{- range .Cells}}
+          <li><a class="{{.Level}}" href="{{.Href}}" title="{{.Version}}: {{.State}}" aria-label="{{.Version}}: {{.State}}">{{.Version}}</a>
+          {{- end}}
+          {{- with .More}}<li><small>+{{.}} older</small>{{end -}}
+        </ul>
+        {{- end}}
+      </tbody>
+    </table>
+    {{- else}}
+    <p>The repository is empty.</p>
+    {{- end}}
+    {{- with .MoreRows}}
+    <p><small>{{.}} more artifacts, all downloaded more recently than these, are not shown.</small></p>
+    {{- end}}
+  </section>
+  {{- end}}
+
+  {{- with .Unused}}
+  <section class="card meters span-4 scroll">
+    <h2>Not downloaded in {{.Days}}<small>Candidates for removal. Check before deleting: a build that already has a file in its local Maven cache doesn't download it again. {{if .ProxiesReport}}Proxies and mirrors report their downloads, unless they run an older Hub or can't reach this one.{{end}} Tracking since {{.Since}}.</small></h2>
+    {{- if .ReportsFrom}}
+    <p>Not enough history yet. The first versions can be listed on {{.ReportsFrom}}.</p>
+    {{- else if not .Count}}
+    <p>Every version has been added or downloaded within that time.</p>
+    {{- else}}
+    <label><span>{{.Count}} versions, {{.Size}}</span><small>share of space used</small><meter value="{{.Bytes}}" max="{{.Total}}">{{.Size}}</meter></label>
+    <table class="list">
+      <thead><tr><th>Version (largest first)<th class="num">Size<th class="num">Last downloaded<th class="num">Added<th>Note</thead>
+      <tbody>
+        {{- range .Rows}}
+        <tr><td><a href="{{.Href}}">{{.Path}}</a><td class="num">{{.Size}}<td class="num">{{.Downloaded}}<td class="num">{{.Added}}<td>{{if .Latest}}newest version{{end}}
+        {{- end}}
+      </tbody>
+    </table>
+    {{- end}}
+  </section>
+  {{- end}}
+
+  <section class="card span-4 scroll">
+    <table class="list">
+      <caption>Newest files<small>By modification time, leaving out checksums, signatures and metadata. Repository figures were read {{.Scanned}}.{{if .Repo.Incomplete}} Some of the repository could not be read, so they are too low.{{end}}</small></caption>
+      <thead><tr><th>File<th class="num">Size<th class="num">Modified</thead>
+      <tbody>
+        {{- range .Recent}}
+        <tr><td><a href="{{.Href}}">{{.Path}}</a><td class="num">{{.Size}}<td class="num">{{.When}}
+        {{- else}}
+        <tr><td colspan="3">No files yet.
+        {{- end}}
+      </tbody>
+    </table>
+  </section>
+</main>
+</body>
+</html>

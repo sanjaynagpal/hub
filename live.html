@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hub live downloads</title>
+<style>
+  :root {
+    color-scheme: light dark; font: 16px/1.4 system-ui, sans-serif;
+    --bg: light-dark(#f4f5f6, #121416); --card: light-dark(#fff, #1b1e21); --track: light-dark(#e8eaed, #2e3338);
+    --border: light-dark(#dcdfe3, #2e3338); --text: light-dark(#1b1e21, #e8eaec); --muted: light-dark(#5b626a, #9aa2ab);
+    --series: light-dark(#2563b0, #5b9ce6); --ok: light-dark(#1f7a44, #4cc47c); --warn: light-dark(#94600a, #e2a93b);
+  }
+  body { margin: 0; background: var(--bg); color: var(--text); font-variant-numeric: tabular-nums }
+  main { max-width: 60rem; margin: 0 auto; padding: 2rem 1.5rem 3rem }
+  h1 { margin: 0 0 .25rem; font-size: 1.6rem }
+  h2 { margin: 2rem 0 .75rem; font-size: 1.1rem }
+  a { color: var(--series) }
+  .muted, small { color: var(--muted); font-size: .85rem }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1rem; margin-top: 1.25rem }
+  .card, li { background: var(--card); border: 1px solid var(--border); border-radius: .5rem; padding: .85rem 1.1rem; min-width: 0 }
+  .card strong { display: block; font-size: 1.75rem; font-weight: normal }
+  #history { display: flex; align-items: flex-end; gap: 2px; height: 3rem; margin-top: .25rem }
+  #history i { flex: 1; min-height: 1px; background: var(--series); transition: height .4s }
+  ul { display: grid; gap: .6rem; margin: 0; padding: 0; list-style: none }
+  li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem 1rem; align-items: baseline; animation: enter .35s ease-out }
+  .file { overflow-wrap: anywhere }
+  .speed { font-weight: bold; text-align: end }
+  .bar { grid-column: 1 / -1; height: .6rem; border-radius: .3rem; background: var(--track); overflow: hidden }
+  .bar div { height: 100%; width: 0; border-radius: inherit; background-color: var(--series); transition: width 1s linear }
+  .active .bar div { background-image: linear-gradient(45deg, #ffffff40 25%, transparent 0 50%, #ffffff40 0 75%, transparent 0); background-size: 1rem 1rem; animation: flow .7s linear infinite }
+  .active.stalled .bar div { background-color: var(--warn); animation-play-state: paused }
+  .active.stalled .speed { color: var(--warn) }
+  .done { animation: flash 1.2s ease-out }
+  .done .bar div { background: var(--ok) }
+  .done.short .bar div { background: var(--warn) }
+  .unknown .bar div { width: 100% !important; opacity: .5 }
+  #problem { color: var(--warn); font-weight: bold }
+  @keyframes enter { from { opacity: 0; transform: translateY(-.5rem) } }
+  @keyframes flow { to { background-position: 1rem 0 } }
+  @keyframes flash { from { background: color-mix(in srgb, var(--ok) 35%, var(--card)) } }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Live downloads</h1>
+  <p class="muted">Updated every second. <a href="dashboard">Dashboard</a></p>
+  <p id="problem" role="status"></p>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+
+  <div class="tiles">
+    <div class="card"><small>Downloading now</small><strong id="count">–</strong></div>
+    <div class="card"><small>Combined speed</small><strong id="total">–</strong></div>
+    <div class="card"><small>Speed, last minute</small><div id="history" aria-hidden="true"></div></div>
+  </div>
+
+  <h2>In progress</h2>
+  <p id="idle" class="muted">Nothing is downloading.</p>
+  <ul id="active"></ul>
+
+  <h2>Just finished</h2>
+  <p id="none" class="muted">Nothing in the last 5 minutes.</p>
+  <ul id="done"></ul>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const rows = new Map();   // download id -> {el, samples, moved}
+const history = Array(60).fill(0);
+for (const _ of history) $("history").append(document.createElement("i"));
+
+function size(n) {
+  if (n < 1024) return Math.round(n) + " B";
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let u = -1;
+  do { n /= 1024; u++; } while (n >= 1024 && u < 3);
+  return n.toFixed(1) + " " + units[u];
+}
+const rate = n => size(n) + "/s";
+
+// File names come from whoever uploaded them: only ever set them as text.
+function newRow() {
+  const el = document.createElement("li");
+  el.innerHTML = '<span class="file"></span><span class="speed"></span><div class="bar"><div></div></div><small class="detail"></small><small class="who"></small>';
+  return el;
+}
+
+function fill(el, d, speed, detail) {
+  el.querySelector(".file").textContent = d.file;
+  el.querySelector(".speed").textContent = speed;
+  el.querySelector(".detail").textContent = detail;
+  el.querySelector(".who").textContent = [d.tool, d.client].filter(Boolean).join(" · ");
+  el.classList.toggle("unknown", d.total < 0);
+  const share = d.total > 0 ? Math.min(100, d.sent / d.total * 100) : d.complete ? 100 : 0;
+  // Wait a frame so that a new bar animates from empty.
+  requestAnimationFrame(() => el.querySelector(".bar div").style.width = share + "%");
+}
+
+function show(data) {
+  const seen = new Set();
+  let combined = 0;
+  for (const d of data.active) {
+    seen.add(d.id);
+    let row = rows.get(d.id);
+    if (!row) {
+      // The first sample stands for the start of the download.
+      row = {el: newRow(), samples: [[data.now - d.ms, 0]], moved: data.now};
+      rows.set(d.id, row);
+      $("active").append(row.el);
+    }
+    // Data moves in bursts, so average over the last few seconds.
+    const last = row.samples[row.samples.length - 1];
+    if (d.sent > last[1]) row.moved = data.now;
+    if (data.now > last[0]) row.samples.push([data.now, d.sent]);
+    while (row.samples.length > 2 && data.now - row.samples[0][0] > 4000) row.samples.shift();
+    const [from, had] = row.samples[0];
+    const stalled = data.now - row.moved > 5000;
+    const speed = stalled || data.now <= from ? 0 : (d.sent - had) / Math.max(data.now - from, 1000) * 1000;
+    combined += speed;
+    row.el.className = "active" + (stalled ? " stalled" : "");
+    const left = d.total > 0 && speed > 0 ? ", about " + Math.ceil((d.total - d.sent) / speed) + " s left" : "";
+    fill(row.el, d, stalled ? "stalled" : rate(speed), size(d.sent) + (d.total >= 0 ? " of " + size(d.total) : "") + left);
+  }
+  for (const d of data.done) {
+    seen.add(d.id);
+    let row = rows.get(d.id);
+    if (!row) {
+      row = {el: newRow()};
+      rows.set(d.id, row);
+    }
+    if (!row.finished) {
+      row.finished = true;
+      row.el.className = "done" + (d.complete ? "" : " short");
+      const seconds = Math.max(d.ms, 1) / 1000;
+      // A short download mostly measures how fast the network buffers filled.
+      fill(row.el, d, seconds < 1 ? "" : rate(d.sent / seconds) + " average",
+        (d.complete ? "Completed, " + size(d.sent) : "Stopped early at " + size(d.sent) + " of " + size(d.total)) +
+        " in " + (seconds < 1 ? "under a second" : seconds.toFixed(1) + " s"));
+    }
+  }
+  for (const [id, row] of rows) {
+    if (!seen.has(id)) { row.el.remove(); rows.delete(id); }
+  }
+  // Newest first; move a row only when it is out of place, to keep animations.
+  data.done.forEach((d, i) => {
+    const el = rows.get(d.id).el;
+    if ($("done").children[i] !== el) $("done").insertBefore(el, $("done").children[i] || null);
+  });
+
+  $("count").textContent = data.active.length;
+  $("total").textContent = rate(combined);
+  $("idle").hidden = data.active.length > 0;
+  $("none").hidden = data.done.length > 0;
+  history.shift();
+  history.push(combined);
+  const peak = Math.max(...history, 1);
+  [...$("history").children].forEach((bar, i) => bar.style.height = history[i] / peak * 100 + "%");
+}
+
+async function poll() {
+  try {
+    const reply = await fetch("downloads", {cache: "no-store", signal: AbortSignal.timeout(5000)});
+    if (!reply.ok) throw new Error(reply.status);
+    show(await reply.json());
+    $("problem").textContent = "";
+  } catch {
+    $("problem").textContent = "Can't reach Hub. These figures are out of date.";
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

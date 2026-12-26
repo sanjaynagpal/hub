@@ -79,6 +79,10 @@ func main() {
 	immutable := flag.Bool("immutable-releases", false, "reject a PUT that would overwrite an existing file outside a -SNAPSHOT version directory (409)")
 	certWarn := flag.Duration("cert-expiry-warning", 7*24*time.Hour, "with TLS: log a daily warning once the certificate has this long or less left (0 = off)")
 	shutdownTimeout := flag.Duration("shutdown-timeout", 30*time.Second, "on SIGINT/SIGTERM, how long to let requests in progress finish")
+	dashboardOn := flag.Bool("dashboard", false, "serve a status page at GET /-/hub/dashboard (behind -read-auth when that is set)")
+	unusedAfter := flag.Duration("unused-after", 90*24*time.Hour, "with -dashboard on a hub: track downloads and list versions not downloaded for this long, e.g. 4320h (0 = off)")
+	catalogOn := flag.Bool("catalog", false, "serve a searchable list of the artifacts at GET /-/hub/catalog (behind -read-auth when that is set)")
+	liveAddresses := flag.Bool("live-addresses", false, "with -dashboard: show client IP addresses on the live downloads page even when it needs no password")
 	accessLog := flag.Bool("access-log", true, "log one line per request (remote addr, method, path, status, bytes, duration) -- turn off if something already sits in front of Hub and logs access (e.g. nginx)")
 	tlsCert := flag.String("tls-cert", "", "path to a PEM certificate chain; with -tls-key, serve HTTPS on -addr. Re-read when the file changes, so renewal needs no restart")
 	tlsKey := flag.String("tls-key", "", "path to the PEM private key for -tls-cert")
@@ -175,10 +179,25 @@ func main() {
 			log.Printf("hub proxy caching %s from %s, serving on %s", repoRoot, upstreamURL, *addr)
 		}
 		var handler http.Handler = newProxyHandler(px, *user, resolvedPass, *readAuth)
+		if *catalogOn {
+			handler = newCatalog(repoRoot, !*mirror, *user, resolvedPass, *readAuth).wrap(handler)
+		}
+		if *dashboardOn {
+			d := newDashboard(repoRoot, px, *user, resolvedPass, *readAuth)
+			d.catalog = *catalogOn
+			d.showAddresses = *liveAddresses
+			handler = d.wrap(handler)
+		}
 		if *accessLog {
 			handler = accessLogMiddleware(handler)
 		}
-		if err := serveUntilSignal(listen, handler); err != nil {
+		err = serveUntilSignal(listen, handler)
+		reportCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+		defer cancel()
+		if reportErr := px.reportUse(reportCtx); reportErr != nil {
+			log.Printf("reporting downloads to upstream: %v", reportErr)
+		}
+		if err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -195,10 +214,29 @@ func main() {
 
 	log.Printf("maven repo serving %s on %s (snapshot-aware metadata enabled)", repoRoot, *addr)
 	var handler http.Handler = newHandler(*user, resolvedPass, *readAuth, *readOnly, *allowProxies)
+	if *catalogOn {
+		handler = newCatalog(repoRoot, false, *user, resolvedPass, *readAuth).wrap(handler)
+	}
+	var usage *usageLog
+	if *dashboardOn {
+		d := newDashboard(repoRoot, nil, *user, resolvedPass, *readAuth)
+		d.catalog = *catalogOn
+		d.showAddresses = *liveAddresses
+		if *unusedAfter > 0 {
+			usage = openUsage(repoRoot, time.Now)
+			go usage.run(context.Background())
+			d.trackUsage(usage, *unusedAfter, *allowProxies)
+		}
+		handler = d.wrap(handler)
+	}
 	if *accessLog {
 		handler = accessLogMiddleware(handler)
 	}
-	if err := serveUntilSignal(listen, handler); err != nil {
+	err = serveUntilSignal(listen, handler)
+	if usage != nil {
+		usage.save()
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 }
@@ -304,6 +342,10 @@ func accessLogMiddleware(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w}
 		start := time.Now()
 		next.ServeHTTP(sw, r)
+		// The live page asks every second; only its failures are worth a line.
+		if r.URL.Path == downloadsPath && sw.status < 400 {
+			return
+		}
 		status := sw.status
 		if status == 0 {
 			status = http.StatusOK
@@ -332,7 +374,7 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, msg string, 
 
 func handlePut(w http.ResponseWriter, r *http.Request) {
 	full, ok := safePath(repoRoot, r.URL.Path)
-	if rel, err := filepath.Rel(repoRoot, full); !ok || err != nil || isStaging(rel) {
+	if rel, err := filepath.Rel(repoRoot, full); !ok || err != nil || isInternal(rel) {
 		http.Error(w, "bad path", http.StatusBadRequest)
 		return
 	}
@@ -398,7 +440,7 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad path", http.StatusBadRequest)
 		return
 	}
-	if rel, err := filepath.Rel(repoRoot, full); err != nil || isStaging(rel) {
+	if rel, err := filepath.Rel(repoRoot, full); err != nil || isInternal(rel) {
 		http.Error(w, "bad path", http.StatusBadRequest)
 		return
 	}
@@ -632,7 +674,7 @@ func handleManifest(w http.ResponseWriter, r *http.Request, user, pass string) {
 			return ignoreNotExist(err)
 		}
 		if d.IsDir() {
-			if d.Name() == stagingDir && filepath.Dir(path) == repoRoot {
+			if isInternal(d.Name()) && filepath.Dir(path) == repoRoot {
 				return fs.SkipDir
 			}
 			return nil

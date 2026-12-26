@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repository catalog</title>
+<style>
+  :root {
+    color-scheme: light dark; font: 16px/1.4 system-ui, sans-serif;
+    --bg: light-dark(#f4f5f6, #121416); --card: light-dark(#fff, #1b1e21); --code: light-dark(#f4f5f6, #121416);
+    --border: light-dark(#dcdfe3, #2e3338); --text: light-dark(#1b1e21, #e8eaec); --muted: light-dark(#5b626a, #9aa2ab);
+    --link: light-dark(#2563b0, #5b9ce6);
+  }
+  body { margin: 0; background: var(--bg); color: var(--text) }
+  main { max-width: 60rem; margin: 0 auto; padding: 2rem 1.5rem 3rem }
+  h1 { margin: 0 0 .25rem; font-size: 1.6rem }
+  h2 { margin: 2rem 0 .75rem; font-size: 1.1rem; overflow-wrap: anywhere }
+  h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere }
+  p { margin: .35rem 0 0 }
+  a { color: var(--link) }
+  .muted { color: var(--muted); font-size: .9rem }
+  form { display: flex; gap: .5rem; margin: 1.25rem 0 }
+  input, button { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--border); border-radius: .375rem; padding: .45rem .75rem }
+  input { flex: 1; min-width: 0 }
+  article, details.setup { margin: 0 0 .75rem; padding: 1rem 1.25rem; background: var(--card); border: 1px solid var(--border); border-radius: .5rem }
+  summary { cursor: pointer; margin-top: .5rem; color: var(--link); font-size: .9rem }
+  details.setup summary { margin: 0 }
+  pre { margin: .5rem 0 0; padding: .75rem; overflow-x: auto; background: var(--code); border-radius: .375rem; font-size: .85rem; user-select: all }
+</style>
+</head>
+<body>
+<main>
+  <h1>Repository catalog</h1>
+  <p class="muted">{{.Total}} artifacts in {{.Groups}} groups. <a href="../../">Browse the files</a>
+  {{- if .Partial}}<br>This is a proxy: it lists only what it has downloaded so far, not everything the hub offers.{{end}}</p>
+
+  <form action="" method="get" role="search">
+    <input type="search" name="q" value="{{.Query}}" aria-label="Search" placeholder="Search by group, artifact or description">
+    <button>Search</button>
+  </form>
+
+  <details class="setup">
+    <summary>How to use this repository</summary>
+    <p class="muted">Add it to your <code>pom.xml</code>, then add the dependencies you need. Check the address if Hub is behind a path prefix. A repository that needs credentials also needs a <code>&lt;server&gt;</code> with the id <code>hub</code> in <code>settings.xml</code>.</p>
+    <pre>&lt;repositories&gt;
+  &lt;repository&gt;
+    &lt;id&gt;hub&lt;/id&gt;
+    &lt;url&gt;{{.URL}}&lt;/url&gt;
+    &lt;snapshots&gt;&lt;enabled&gt;true&lt;/enabled&gt;&lt;/snapshots&gt;
+  &lt;/repository&gt;
+&lt;/repositories&gt;</pre>
+  </details>
+
+  {{- if .Query}}
+  <p class="muted">{{.Matches}} of {{.Total}} match. <a href="catalog">Show all</a></p>
+  {{- end}}
+  {{- range .Sections}}
+  <h2>{{.Group}}</h2>
+  {{- range .Entries}}
+  <article>
+    <h3>{{.Artifact}}{{with .Name}} <span class="muted">{{.}}</span>{{end}}</h3>
+    {{- with .Description}}
+    <p>{{.}}</p>
+    {{- end}}
+    <p class="muted">{{with .Release}}Latest release <strong>{{.}}</strong> · {{end}}{{with .Snapshot}}In development <strong>{{.}}</strong> · {{end}}{{len .Versions}} version{{if ne (len .Versions) 1}}s{{end}} · updated {{.UpdatedOn}}{{with .Packaging}} · {{.}}{{end}}</p>
+    <details>
+      <summary>Use it</summary>
+      <pre>{{.Snippet}}</pre>
+      <p class="muted">All versions: {{range $i, $v := .Versions}}{{if $i}}, {{end}}{{$v}}{{end}} · <a href="../../{{.Path}}">files</a></p>
+    </details>
+  </article>
+  {{- end}}
+  {{- else}}
+  <p>{{if .Query}}Nothing matches.{{else}}The repository has no artifacts yet.{{end}}</p>
+  {{- end}}
+  {{- with .Hidden}}
+  <p class="muted">{{.}} more not shown. Search to narrow the list.</p>
+  {{- end}}
+</main>
+</body>
+</html>

@@ -255,6 +255,33 @@
         state: absent
 
     # ---- mavenrepo ---------------------------------------------------------
+    # Hub logs to its own journal, so that its retention doesn't apply to the
+    # rest of the host. That needs systemd 245 or newer.
+    - name: Read the systemd version
+      ansible.builtin.command: systemctl --version
+      register: systemd_version
+      changed_when: false
+      check_mode: false
+
+    - name: Check that journal namespaces and the retention period are usable
+      ansible.builtin.assert:
+        that:
+          - systemd_version.stdout.split()[1] | int >= 245
+          - mavenrepo_log_retention_days | int >= 2
+        fail_msg: "Needs systemd 245 or newer and mavenrepo_log_retention_days of 2 or more"
+
+    - name: Set how long Hub's log is kept
+      ansible.builtin.template:
+        src: journald-mavenrepo.conf.j2
+        dest: /etc/systemd/journald@mavenrepo.conf
+        mode: "0644"
+      register: journal_conf
+
+    - name: Apply new log settings if that journal is already running
+      ansible.builtin.command: systemctl try-restart systemd-journald@mavenrepo.service
+      when: journal_conf is changed
+      changed_when: true
+
     - name: Install the mavenrepo systemd unit
       ansible.builtin.template:
         src: mavenrepo.service.j2

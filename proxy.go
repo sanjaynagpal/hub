@@ -71,6 +71,11 @@ type proxyState struct {
 	synced    atomic.Bool  // the latest resync pass succeeded
 	lastSync  atomic.Int64 // Unix seconds of the last successful pass
 
+	// File requests answered from the cache, and those fetched from upstream.
+	cacheHits, cacheMisses atomic.Int64
+
+	pending pendingUse // downloads to report to the upstream
+
 	syncCh           chan struct{} // holds at most one pending resync request
 	eventIdleTimeout time.Duration // silence after which the event stream is dead
 }
@@ -149,6 +154,8 @@ func (p *proxyState) serveOrFetch(w http.ResponseWriter, r *http.Request, fileSe
 	}
 
 	if statErr == nil { // cache hit
+		p.cacheHits.Add(1)
+		p.noteUse(r.URL.Path)
 		fileServer.ServeHTTP(w, r)
 		return
 	}
@@ -165,6 +172,8 @@ func (p *proxyState) serveOrFetch(w http.ResponseWriter, r *http.Request, fileSe
 	case result.status == http.StatusNotFound:
 		http.NotFound(w, r)
 	default:
+		p.cacheMisses.Add(1)
+		p.noteUse(r.URL.Path)
 		fileServer.ServeHTTP(w, r) // now on disk; also correctly serves HEAD/Range
 	}
 }
@@ -295,6 +304,7 @@ func (p *proxyState) doUpstreamGet(ctx context.Context, relPath string) (body io
 	if err != nil {
 		return nil, 0, 0, err
 	}
+	req.Header.Set(proxyHeader, "1")
 	if p.upstreamUser != "" {
 		req.SetBasicAuth(p.upstreamUser, p.upstreamPass)
 	}
@@ -601,6 +611,7 @@ func bytesEqual(a, b []byte) bool {
 // proxy may hold a cache from an earlier run.
 func (p *proxyState) startBackgroundSync(ctx context.Context) {
 	go p.runSync(ctx)
+	go p.runUsageReports(ctx)
 	p.requestSync()
 	if p.mirror {
 		go p.runMirrorPollFallback(ctx)

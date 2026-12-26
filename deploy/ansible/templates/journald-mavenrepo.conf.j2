@@ -1,0 +1,12 @@
+# Managed by Ansible. Settings for Hub's own log (LogNamespace=mavenrepo in
+# mavenrepo.service), which holds client IP addresses. Read it with:
+#   journalctl --namespace=mavenrepo
+[Journal]
+Storage=persistent
+# Whole files are deleted, each covering at most a day, so this is one day less
+# than mavenrepo_log_retention_days to keep nothing older than that.
+MaxRetentionSec={{ (mavenrepo_log_retention_days | int) - 1 }}day
+MaxFileSec=1day
+SystemMaxUse={{ mavenrepo_log_max_size }}
+# A copy in syslog would be kept on syslog's schedule instead.
+ForwardToSyslog=no

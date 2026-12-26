@@ -105,6 +105,21 @@ a 5th `allowProxies bool` param; when true it serves `GET /-/hub/events` (a
 long-lived NDJSON stream of change notifications, see below) ahead of the
 normal file-serving path.
 
+`-dashboard` wraps the handler of either mode in `dashboard.wrap`
+(`dashboard.go`, page in the embedded `dashboard.html`), which serves
+`/-/hub/dashboard` and counts other requests. The page is plain HTML and CSS
+(no script, no external assets; its CSP forbids both).
+`live.go`/`live.html` add `/-/hub/live`, the one page with a script; its CSP
+allows that script by hash, so never set file names with `innerHTML`.
+`usage.go` records when each version was last downloaded (hub mode only, saved
+in `<root>/.hub-data/`); proxies and mirrors report their downloads to
+`POST /-/hub/used`, and their own upstream requests carry `X-Hub-Proxy` so they
+aren't counted. Under-reporting use here can get a live artifact deleted.
+
+`-catalog` (`catalog.go`, `catalog.html`) is the consumer-facing list of
+artifacts at `/-/hub/catalog`, built from the repository layout and each
+artifact's newest POM. Same no-script rule as the dashboard.
+
 ### TLS (`tls.go`)
 
 Both modes start through `serve(serveConfig, handler)`. With no `-tls-cert` it
@@ -117,8 +132,8 @@ certificate non-fatal at startup, for first issuance.
 `handlePut` reads the body without `mu` and takes it only to rename and
 regenerate. Each read is bounded by `uploadIdleTimeout`, which relies on
 `statusWriter.Unwrap` — keep it on any `ResponseWriter` wrapper. Anything that
-walks or serves the repo root must skip the staging directory (`repoFS`,
-`handleManifest`).
+walks or serves the repo root must skip Hub's own directories (`isInternal`:
+staging and `.hub-data`).
 
 `serve` also shuts down gracefully when its context ends (`run`): `onShutdown`
 closes the event streams, which would otherwise use up the whole timeout, and it
